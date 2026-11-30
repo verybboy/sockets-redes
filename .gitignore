@@ -10,6 +10,16 @@ servidor
 cliente
 clientcp
 clientudp
+servidor_tcp
+cliente_tcp
 
 # Logs generados
 *.log
+
+# Copias locales de estudio de los ejemplos, comentadas linea a linea
+/ejemplos/comentados/servidor.c
+/ejemplos/comentados/clientcp.c
+/ejemplos/comentados/clientudp.c
+
+# Copia de conversaciones codex
+codex_sockets.md
