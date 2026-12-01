@@ -11,52 +11,55 @@
 
 #define PUERTO 10938
 
-int main(int argc, char *argv[])
+int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - argumentos recibidos
 {
-    int s = -1;
-    int resultado = EXIT_FAILURE;
-    struct sockaddr_in direccion = {0};
-    struct addrinfo hints = {0}, *res;
-    const char mensaje[] = "Hola servidor";
+    int s = -1; // Donde vamos a guardar el socket
+    int resultado = EXIT_FAILURE; // Indica si el programa termina correctamente o no
+    struct sockaddr_in direccion = {0}; // Almacenará la IP y puerto del servidor
+    struct addrinfo hints = {0}, *res; // hints - Que dirección vamos a buscar / res - Almacena el resultado de la busqueda
+    const char mensaje[] = "Hola servidor"; // 
     char respuesta[sizeof("Hola cliente")];
-    size_t total = 0;
-    int errcode;
+    size_t total = 0; // Número de bits enviados y recibidos
+    int errcode; // Almancenará el código de error de la función getaddrinfo()
 
+    // Pide siempre 2 argumentos, el nombre del ejecutable y la dirección/nombre del servidor
     if (argc != 2) {
         fprintf(stderr, "Uso: %s <nombre o IP del servidor>\n", argv[0]);
         return EXIT_FAILURE;
     }
 
-    s = socket(AF_INET, SOCK_STREAM, 0);
+    s = socket(AF_INET, SOCK_STREAM, 0); //Iniciamos el socket con IPv4 (AF_INET) y TCP (SOCK_STREAM)
     if (s == -1) {
         perror("socket");
         goto cerrar;
     }
 
     /* Resolver el nombre o la IP como en el ejemplo del profesor. */
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    errcode = getaddrinfo(argv[1], NULL, &hints, &res);
+    // CONFIGURAMOS LAS BUSQUEDAS QUE QUEREMOS HACER Y HACEMOS LA BUSQUEDA
+    hints.ai_family = AF_INET; // Que direcciones vamos a buscar en el servidor (IPv4)
+    hints.ai_socktype = SOCK_STREAM; // Que tipo de comunicación vamos a buscar en el servidor (TCP)
+    errcode = getaddrinfo(argv[1], NULL, &hints, &res); // argv[1] - Nombre del servidor / NULL - puerto pero no lo indicamos / &hints - Que caracteristicas buscamos / &res - Donde se guarda el resultado de la busqueda
+    //Control de errores de getaddrinfo
     if (errcode != 0) {
         fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(errcode));
         goto cerrar;
     }
-    direccion.sin_family = AF_INET;
-    direccion.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-    direccion.sin_port = htons(PUERTO);
-    freeaddrinfo(res);
+    // CONFIGURAMOS LA DIRECCIÓN DEL SERVIDOR
+    direccion.sin_family = AF_INET; //La ip que vamos a usar es IPv4
+    direccion.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr; //La dirección la que tenemos almacenada en la variable "res"
+    direccion.sin_port = htons(PUERTO); //Y el puerto que hemos declarado como define
+    freeaddrinfo(res); //Liberamos la var "res" de los resultados de las busquedas
 
-    if (connect(s, (const struct sockaddr *)&direccion,
-                sizeof(direccion)) == -1) {
+    // NOS INTENTAMOS CONECTAR AL SERVIDOR
+    if (connect(s, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) { // s - Socket que hemos creado / &direccion - Dirección del servidor / sizeof(direccion) - Tamaño de la estructura de dirección
         perror("connect");
         goto cerrar;
     }
-    printf("Conectado a %s:%d\n", argv[1], PUERTO);
+    printf("Conectado a %s:%d\n", argv[1], PUERTO); //Informamos por pantalla que nos hemos conectado
 
     /* Completar los envios parciales, sin transmitir el '\0' de C. */
-    while (total < sizeof(mensaje) - 1) {
-        ssize_t n = send(s, mensaje + total,
-                         sizeof(mensaje) - 1 - total, MSG_NOSIGNAL);
+    while (total < sizeof(mensaje) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
+        ssize_t n = send(s, mensaje + total, sizeof(mensaje) - 1 - total, MSG_NOSIGNAL);
         if (n == -1) {
             if (errno == EINTR) {
                 continue;
