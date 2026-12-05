@@ -10,7 +10,7 @@
 
 int main(void)
 {
-    int escucha = -1, conexion = -1;
+    int escucha = -1, conexion = -1; 
     int resultado = EXIT_FAILURE;
     struct sockaddr_in direccion = {0};
     char mensaje[sizeof("Hola servidor")];
