@@ -12,6 +12,8 @@ clientcp
 clientudp
 servidor_tcp
 cliente_tcp
+servidor_udp
+cliente_udp
 
 # Logs generados
 *.log
