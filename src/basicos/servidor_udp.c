@@ -36,8 +36,7 @@ int main(void)
 
     /* Recibir un datagrama y obtener la direccion y puerto del cliente.
      * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer. */
-    recibidos = recvfrom(s, mensaje, sizeof(mensaje) - 1, MSG_TRUNC,
-                         (struct sockaddr *)&cliente, &longitud_cliente);
+    recibidos = recvfrom(s, mensaje, sizeof(mensaje) - 1, MSG_TRUNC, (struct sockaddr *)&cliente, &longitud_cliente);
     if (recibidos == -1) {
         perror("recvfrom");
         goto cerrar;
@@ -50,8 +49,7 @@ int main(void)
     printf("Recibido: %s\n", mensaje);
 
     /* Devolver los mismos bytes, sin incluir el terminador anadido. */
-    enviados = sendto(s, mensaje, (size_t)recibidos, 0,
-                      (const struct sockaddr *)&cliente, longitud_cliente);
+    enviados = sendto(s, mensaje, (size_t)recibidos, 0, (const struct sockaddr *)&cliente, longitud_cliente);
     if (enviados == -1) {
         perror("sendto");
         goto cerrar;

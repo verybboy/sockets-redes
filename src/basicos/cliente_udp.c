@@ -37,8 +37,7 @@ int main(int argc, char *argv[])
     direccion_local.sin_family = AF_INET;
     direccion_local.sin_addr.s_addr = INADDR_ANY;
     direccion_local.sin_port = htons(0);
-    if (bind(s, (const struct sockaddr *)&direccion_local,
-             sizeof(direccion_local)) == -1) {
+    if (bind(s, (const struct sockaddr *)&direccion_local, sizeof(direccion_local)) == -1) {
         perror("bind");
         goto cerrar;
     }
@@ -57,8 +56,7 @@ int main(int argc, char *argv[])
     freeaddrinfo(res);
 
     /* Enviar un unico datagrama, sin el '\0' de C. */
-    enviados = sendto(s, mensaje, sizeof(mensaje) - 1, 0,
-                      (const struct sockaddr *)&direccion, sizeof(direccion));
+    enviados = sendto(s, mensaje, sizeof(mensaje) - 1, 0, (const struct sockaddr *)&direccion, sizeof(direccion)); //Necesitamos especificar la dirección del servidor al que queremos enviar el datagrama porque no hay una conexión establecida como en TCP
     if (enviados == -1) {
         perror("sendto");
         goto cerrar;
@@ -70,8 +68,7 @@ int main(int argc, char *argv[])
     printf("Enviado a %s:%d: %s\n", argv[1], PUERTO, mensaje);
 
     /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
-    recibidos = recvfrom(s, respuesta, sizeof(respuesta) - 1, MSG_TRUNC,
-                         NULL, NULL);
+    recibidos = recvfrom(s, respuesta, sizeof(respuesta) - 1, MSG_TRUNC,NULL, NULL); //Respuesta es el buffer donde se almacenará el datagrama recibido
     if (recibidos == -1) {
         perror("recvfrom");
         goto cerrar;

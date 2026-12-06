@@ -22,8 +22,6 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
     char respuesta[sizeof("Hola cliente")];
     size_t total = 0; // Número de bits enviados y recibidos
     int errcode; // Almancenará el código de error de la función getaddrinfo()
-    //PRUEBA
-    char prueba[] = {0};
 
     // Pide siempre 2 argumentos, el nombre del ejecutable y la dirección/nombre del servidor
     if (argc != 2) {
@@ -60,30 +58,9 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
     }
     printf("Conectado a %s:%d\n", argv[1], PUERTO); //Informamos por pantalla que nos hemos conectado
 
-    //PRUEBA
-    printf("Introduce un texto: ");
-    fgets(prueba, sizeof(prueba), stdin);
-
-    while (total < sizeof(prueba) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
-        ssize_t n = send(s, prueba + total, sizeof(prueba) - 1 - total, MSG_NOSIGNAL); 
-        if (n == -1) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("send");
-            goto cerrar;
-        }
-        if (n == 0) {
-            fprintf(stderr, "send no pudo avanzar.\n");
-            goto cerrar;
-        }
-        total += (size_t)n;
-    }
-    printf("Enviado: %s\n", prueba);
-
     /* Completar los envios parciales, sin transmitir el '\0' de C. */
     //Bucle para enviar el mensaje al servidor
-    /*while (total < sizeof(mensaje) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
+    while (total < sizeof(mensaje) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
         ssize_t n = send(s, mensaje + total, sizeof(mensaje) - 1 - total, MSG_NOSIGNAL); 
         if (n == -1) {
             if (errno == EINTR) {
@@ -98,7 +75,7 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
         }
         total += (size_t)n;
     }
-    printf("Enviado: %s\n", mensaje);*/
+    printf("Enviado: %s\n", mensaje);
 
     /* Reunir la respuesta de longitud conocida aunque llegue por partes. */
     //Bucle para recibir la respuesta del servidor

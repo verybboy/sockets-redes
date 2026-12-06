@@ -40,7 +40,7 @@ int main(void)
 
     /* Aceptar una unica conexion. */
     do {
-        conexion = accept(escucha, NULL, NULL); //Esta línea es bloqueante, se queda esperando hasta que un cliente se conecte
+        conexion = accept(escucha, NULL, NULL); //Esta línea es bloqueante, se queda esperando hasta que un cliente se conecte y crea un socket para esa conexión
     } while (conexion == -1 && errno == EINTR);
     if (conexion == -1) {
         perror("accept");
@@ -70,8 +70,7 @@ int main(void)
     /* Completar los envios parciales; evitar SIGPIPE si el cliente cierra. */
     total = 0;
     while (total < sizeof(respuesta) - 1) {
-        ssize_t n = send(conexion, respuesta + total,
-                         sizeof(respuesta) - 1 - total, MSG_NOSIGNAL);
+        ssize_t n = send(conexion, respuesta + total, sizeof(respuesta) - 1 - total, MSG_NOSIGNAL);
         if (n == -1) {
             if (errno == EINTR) {
                 continue;
