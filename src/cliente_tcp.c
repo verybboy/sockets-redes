@@ -21,6 +21,8 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
     char respuesta[sizeof("Hola cliente")];
     size_t total = 0; // Número de bits enviados y recibidos
     int errcode; // Almancenará el código de error de la función getaddrinfo()
+    //PRUEBA
+    char prueba[100] = {0};
 
     // Pide siempre 2 argumentos, el nombre del ejecutable y la dirección/nombre del servidor
     if (argc != 2) {
@@ -47,19 +49,22 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
     // CONFIGURAMOS LA DIRECCIÓN DEL SERVIDOR
     direccion.sin_family = AF_INET; //La ip que vamos a usar es IPv4
     direccion.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr; //La dirección la que tenemos almacenada en la variable "res"
-    direccion.sin_port = htons(PUERTO); //Y el puerto que hemos declarado como define
+    direccion.sin_port = htons(PUERTO); //Y el puerto que hemos declarado como define, es el puerto del servidor al que nos vamos a conectar
     freeaddrinfo(res); //Liberamos la var "res" de los resultados de las busquedas
 
-    // NOS INTENTAMOS CONECTAR AL SERVIDOR
+    // INTENTAMOS CONECTAR EL SOCKET AL SERVIDOR
     if (connect(s, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) { // s - Socket que hemos creado / &direccion - Dirección del servidor / sizeof(direccion) - Tamaño de la estructura de dirección
         perror("connect");
         goto cerrar;
     }
     printf("Conectado a %s:%d\n", argv[1], PUERTO); //Informamos por pantalla que nos hemos conectado
 
-    /* Completar los envios parciales, sin transmitir el '\0' de C. */
-    while (total < sizeof(mensaje) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
-        ssize_t n = send(s, mensaje + total, sizeof(mensaje) - 1 - total, MSG_NOSIGNAL);
+    //PRUEBA
+    printf("Introduce un texto: ");
+    scanf("%99s", prueba);
+
+    while (total < sizeof(prueba) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
+        ssize_t n = send(s, prueba + total, sizeof(prueba) - 1 - total, MSG_NOSIGNAL); 
         if (n == -1) {
             if (errno == EINTR) {
                 continue;
@@ -73,13 +78,32 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
         }
         total += (size_t)n;
     }
-    printf("Enviado: %s\n", mensaje);
+    printf("Enviado: %s\n", prueba);
+
+    /* Completar los envios parciales, sin transmitir el '\0' de C. */
+    //Bucle para enviar el mensaje al servidor
+    /*while (total < sizeof(mensaje) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
+        ssize_t n = send(s, mensaje + total, sizeof(mensaje) - 1 - total, MSG_NOSIGNAL); 
+        if (n == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("send");
+            goto cerrar;
+        }
+        if (n == 0) {
+            fprintf(stderr, "send no pudo avanzar.\n");
+            goto cerrar;
+        }
+        total += (size_t)n;
+    }
+    printf("Enviado: %s\n", mensaje);*/
 
     /* Reunir la respuesta de longitud conocida aunque llegue por partes. */
+    //Bucle para recibir la respuesta del servidor
     total = 0;
     while (total < sizeof(respuesta) - 1) {
-        ssize_t n = recv(s, respuesta + total,
-                         sizeof(respuesta) - 1 - total, 0);
+        ssize_t n = recv(s, respuesta + total, sizeof(respuesta) - 1 - total, 0);
         if (n == -1) {
             if (errno == EINTR) {
                 continue;

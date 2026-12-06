@@ -23,16 +23,16 @@ int main(void)
         perror("socket");
         goto cerrar;
     }
+
     direccion.sin_family = AF_INET;
     direccion.sin_addr.s_addr = INADDR_ANY;
     direccion.sin_port = htons(PUERTO);
 
-    if (bind(escucha, (const struct sockaddr *)&direccion,
-             sizeof(direccion)) == -1) {
+    if (bind(escucha, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) {
         perror("bind");
         goto cerrar;
     }
-    if (listen(escucha, 1) == -1) {
+    if (listen(escucha, 1) == -1) { //Solo acepta una conexión entrante
         perror("listen");
         goto cerrar;
     }
@@ -40,7 +40,7 @@ int main(void)
 
     /* Aceptar una unica conexion. */
     do {
-        conexion = accept(escucha, NULL, NULL);
+        conexion = accept(escucha, NULL, NULL); //Esta línea es bloqueante, se queda esperando hasta que un cliente se conecte
     } while (conexion == -1 && errno == EINTR);
     if (conexion == -1) {
         perror("accept");
@@ -50,8 +50,7 @@ int main(void)
 
     /* Recibir el mensaje completo de longitud conocida, sin el '\0'. */
     while (total < sizeof(mensaje) - 1) {
-        ssize_t n = recv(conexion, mensaje + total,
-                         sizeof(mensaje) - 1 - total, 0);
+        ssize_t n = recv(conexion, mensaje + total, sizeof(mensaje) - 1 - total, 0);
         if (n == -1) {
             if (errno == EINTR) {
                 continue;
