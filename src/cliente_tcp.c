@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <string.h>
 
 #define PUERTO 10938
 
@@ -22,7 +23,7 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
     size_t total = 0; // Número de bits enviados y recibidos
     int errcode; // Almancenará el código de error de la función getaddrinfo()
     //PRUEBA
-    char prueba[100] = {0};
+    char prueba[] = {0};
 
     // Pide siempre 2 argumentos, el nombre del ejecutable y la dirección/nombre del servidor
     if (argc != 2) {
@@ -61,7 +62,7 @@ int main(int argc, char *argv[]) //argc - nº argumentos recibidos / argv[] - ar
 
     //PRUEBA
     printf("Introduce un texto: ");
-    scanf("%99s", prueba);
+    fgets(prueba, sizeof(prueba), stdin);
 
     while (total < sizeof(prueba) - 1) { //Se utiliza un while porque send() no garantiza que todos los bytes se envíen en una única llamada / Por ejemplo primero envia "Hola" y luego "Mundo"
         ssize_t n = send(s, prueba + total, sizeof(prueba) - 1 - total, MSG_NOSIGNAL); 
