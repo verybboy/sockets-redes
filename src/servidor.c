@@ -7,9 +7,11 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define PUERTO 10938
+#define TIEMPO_ESPERA_TCP 5
 #define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
 #define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
 
@@ -138,9 +140,11 @@ incorrecta:
 }
 
 /* Construir las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP. */
-static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta, int *cerrar_conexion)
+static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta,
+                              int *cerrar_conexion, int tipo)
 {
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
+    char cabecera_keep_alive[64] = "";
     const char *estado = "200 OK";
     FILE *archivo = NULL;
     size_t longitud_contenido;
@@ -189,13 +193,20 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
         }
     }
 
+    /* El timeout de inactividad se aplica unicamente a las conexiones TCP. */
+    if (tipo == SOCK_STREAM && !*cerrar_conexion) {
+        snprintf(cabecera_keep_alive, sizeof(cabecera_keep_alive),
+                 "Keep-Alive: timeout=%d\r\n", TIEMPO_ESPERA_TCP);
+    }
     /* Content-Length cuenta los bytes del cuerpo, tanto del archivo como del error. */
     longitud_cabeceras = snprintf(respuesta, TAM_BUFFER + 1,
                                  "HTTP/1.1 %s\r\n"
                                  "Server: Servidor de la USAL\r\n"
                                  "Connection: %s\r\n"
+                                 "%s"
                                  "Content-Length: %zu\r\n\r\n", estado,
-                                 *cerrar_conexion ? "close" : "keep-alive", longitud_contenido);
+                                 *cerrar_conexion ? "close" : "keep-alive",
+                                 cabecera_keep_alive, longitud_contenido);
     if (longitud_cabeceras < 0 || (size_t)longitud_cabeceras + longitud_contenido > TAM_BUFFER) {
         fprintf(stderr, "La respuesta HTTP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
         return -1;
@@ -208,6 +219,14 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
 
 static void atender_tcp(int sckt_tcp_conexion)
 {
+    struct timeval tiempo_espera = {TIEMPO_ESPERA_TCP, 0};
+
+    /* Cada recv puede esperar hasta cinco segundos sin recibir nuevos datos. */
+    if (setsockopt(sckt_tcp_conexion, SOL_SOCKET, SO_RCVTIMEO,
+                   &tiempo_espera, sizeof(tiempo_espera)) == -1) {
+        perror("setsockopt SO_RCVTIMEO");
+        return;
+    }
     while (1) {
         char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
         size_t total = 0, enviados = 0;
@@ -226,6 +245,10 @@ static void atender_tcp(int sckt_tcp_conexion)
             if (n == -1) {
                 if (errno == EINTR) {
                     continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    printf("[TCP] Timeout de %d segundos. Finalizando conexion.\n", TIEMPO_ESPERA_TCP);
+                    return;
                 }
                 perror("recv TCP");
                 return;
@@ -252,7 +275,7 @@ static void atender_tcp(int sckt_tcp_conexion)
         printf("[TCP] Peticion recibida:\n%s", buffer_http);
 
         /* Reutilizar el buffer de la peticion para almacenar la respuesta. */
-        longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion);
+        longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion, SOCK_STREAM);
         if (longitud_respuesta == -1) {
             return;
         }
@@ -314,7 +337,7 @@ static void atender_udp(int sckt_udp)
     printf("[UDP] Peticion recibida:\n%s", buffer_http);
 
     /* Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor. */
-    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion);
+    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion, SOCK_DGRAM);
     if (longitud_respuesta == -1) {
         return;
     }

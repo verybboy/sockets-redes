@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +13,19 @@
 #include <unistd.h>
 
 #define PUERTO 10938
+#define TIEMPO_ESPERA_UDP 6
+#define MAX_INTENTOS_UDP 5
 #define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
 #define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
+
+static volatile sig_atomic_t alarma_expirada = 0;
+
+/* El manejador solo marca la expiracion; los mensajes se muestran en main. */
+static void atender_alarma(int senal)
+{
+    (void)senal;
+    alarma_expirada = 1;
+}
 
 /* Igual que en el servidor: bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
 static int validar_cabeceras(const char *respuesta, size_t longitud)
@@ -167,6 +179,7 @@ int main(int argc, char *argv[])
     int tipo;
     struct sockaddr_in direccion_local = {0}, direccion = {0};
     struct addrinfo hints = {0}, *res;
+    struct sigaction accion_alarma = {0};
     char peticion[TAM_BUFFER + 1], respuesta[TAM_BUFFER + 1];
     char orden[MAX_LINEA + 1], *metodo, *recurso, *indicador;
     size_t longitud_peticion, longitud_contenido, longitud_respuesta;
@@ -199,6 +212,14 @@ int main(int argc, char *argv[])
     }
 
     if (tipo == SOCK_DGRAM) {
+        /* Sin SA_RESTART, SIGALRM puede interrumpir recvfrom. */
+        accion_alarma.sa_handler = atender_alarma;
+        sigemptyset(&accion_alarma.sa_mask);
+        accion_alarma.sa_flags = 0;
+        if (sigaction(SIGALRM, &accion_alarma, NULL) == -1) {
+            perror("sigaction SIGALRM");
+            goto cerrar;
+        }
         /* El puerto 0 permite que el sistema asigne un puerto efimero. */
         direccion_local.sin_family = AF_INET;
         direccion_local.sin_addr.s_addr = INADDR_ANY;
@@ -286,6 +307,10 @@ int main(int argc, char *argv[])
                     if (errno == EINTR) {
                         continue;
                     }
+                    if (errno == EPIPE || errno == ECONNRESET) {
+                        fprintf(stderr, "[TCP] La conexion ha finalizado; no se puede enviar la peticion.\n");
+                        goto cerrar;
+                    }
                     perror("send");
                     goto cerrar;
                 }
@@ -297,21 +322,6 @@ int main(int argc, char *argv[])
             }
             printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
 
-        } else {
-            ssize_t enviados;
-
-            /* Enviar un unico datagrama, sin el '\0' de C. */
-            enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
-                              (const struct sockaddr *)&direccion, sizeof(direccion));
-            if (enviados == -1) {
-                perror("sendto");
-                goto cerrar;
-            }
-            if ((size_t)enviados != longitud_peticion) {
-                fprintf(stderr, "Envio incompleto del datagrama.\n");
-                goto cerrar;
-            }
-            printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
         }
 
         total = 0;
@@ -329,11 +339,19 @@ int main(int argc, char *argv[])
                     if (errno == EINTR) {
                         continue;
                     }
+                    if (errno == ECONNRESET) {
+                        fprintf(stderr, "[TCP] El servidor ha cerrado la conexion.\n");
+                        goto cerrar;
+                    }
                     perror("recv");
                     goto cerrar;
                 }
                 if (n == 0) {
-                    fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar las cabeceras.\n");
+                    if (total == 0) {
+                        fprintf(stderr, "[TCP] El servidor ha cerrado la conexion.\n");
+                    } else {
+                        fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar las cabeceras.\n");
+                    }
                     goto cerrar;
                 }
                 total += (size_t)n;
@@ -341,12 +359,46 @@ int main(int argc, char *argv[])
                 longitud_cabeceras = validar_cabeceras(respuesta, total);
             }
         } else {
-            ssize_t recibidos;
+            ssize_t enviados, recibidos = -1;
+            int intento, error_recepcion;
 
-            /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
-            recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
-            if (recibidos == -1) {
+            /* Cada peticion tiene hasta cinco intentos, usando el mismo socket y contenido. */
+            for (intento = 1; intento <= MAX_INTENTOS_UDP; intento++) {
+                /* Enviar un unico datagrama, sin el '\0' de C. */
+                enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
+                                  (const struct sockaddr *)&direccion, sizeof(direccion));
+                if (enviados == -1) {
+                    perror("sendto");
+                    goto cerrar;
+                }
+                if ((size_t)enviados != longitud_peticion) {
+                    fprintf(stderr, "Envio incompleto del datagrama.\n");
+                    goto cerrar;
+                }
+                printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
+                alarma_expirada = 0;
+                alarm(TIEMPO_ESPERA_UDP);
+                /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
+                do {
+                    recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
+                } while (recibidos == -1 && errno == EINTR && !alarma_expirada);
+                error_recepcion = errno;
+                alarm(0);
+                if (recibidos != -1) {
+                    break;
+                }
+                if (error_recepcion == EINTR && alarma_expirada) {
+                    if (intento < MAX_INTENTOS_UDP) {
+                        printf("[UDP] Timeout. Intento %d de %d.\n", intento + 1, MAX_INTENTOS_UDP);
+                    }
+                    continue;
+                }
+                errno = error_recepcion;
                 perror("recvfrom");
+                goto cerrar;
+            }
+            if (recibidos == -1) {
+                fprintf(stderr, "[UDP] No se ha recibido respuesta tras %d intentos.\n", MAX_INTENTOS_UDP);
                 goto cerrar;
             }
             if ((size_t)recibidos > TAM_BUFFER) {
@@ -378,6 +430,10 @@ int main(int argc, char *argv[])
                     if (errno == EINTR) {
                         continue;
                     }
+                    if (errno == ECONNRESET) {
+                        fprintf(stderr, "[TCP] El servidor ha cerrado la conexion.\n");
+                        goto cerrar;
+                    }
                     perror("recv");
                     goto cerrar;
                 }
@@ -403,6 +459,9 @@ int main(int argc, char *argv[])
     printf("[%s] Dialogo finalizado.\n", argv[2]);
 
 cerrar:
+    if (tipo == SOCK_DGRAM) {
+        alarm(0);
+    }
     if (sckt_cliente != -1 && close(sckt_cliente) == -1) {
         perror("close");
         resultado = EXIT_FAILURE;
