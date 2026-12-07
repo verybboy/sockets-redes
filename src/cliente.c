@@ -14,9 +14,6 @@
 #define PUERTO 10938
 #define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
 #define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
-/* Cambiar estas constantes para probar otras peticiones. */
-#define METODO_PETICION "GET"
-#define RECURSO_PETICION "/index.html"
 
 /* Igual que en el servidor: bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
 static int validar_cabeceras(const char *respuesta, size_t longitud)
@@ -61,7 +58,7 @@ delimitacion_incorrecta:
 
 /* Interpretar las cabeceras una sola vez, tanto para TCP como para UDP. */
 static int interpretar_respuesta(const char *respuesta, size_t longitud_cabeceras,
-                                size_t *longitud_contenido)
+                                size_t *longitud_contenido, int *cerrar_conexion)
 {
     char copia[TAM_BUFFER + 1];
     char *linea, *fin_linea, *version, *codigo_estado, *descripcion_estado;
@@ -143,6 +140,8 @@ static int interpretar_respuesta(const char *respuesta, size_t longitud_cabecera
         fprintf(stderr, "La respuesta no incluye Content-Length.\n");
         return 0;
     }
+    *cerrar_conexion = (conexion != NULL && strcasecmp(conexion, "close") == 0) ||
+                       strcmp(codigo_estado, "501") == 0;
     printf("Version HTTP: %s\nCodigo de estado: %s\nEstado: %s\nServer: %s\nConnection: %s\n",
            version, codigo_estado, descripcion_estado,
            servidor != NULL ? servidor : "(no indicado)", conexion != NULL ? conexion : "(no indicada)");
@@ -169,9 +168,10 @@ int main(int argc, char *argv[])
     struct sockaddr_in direccion_local = {0}, direccion = {0};
     struct addrinfo hints = {0}, *res;
     char peticion[TAM_BUFFER + 1], respuesta[TAM_BUFFER + 1];
+    char orden[MAX_LINEA + 1], *metodo, *recurso, *indicador;
     size_t longitud_peticion, longitud_contenido, longitud_respuesta;
     size_t total = 0;
-    int errcode, longitud, longitud_cabeceras = 0;
+    int errcode, longitud, longitud_cabeceras = 0, cerrar_peticion, cerrar_respuesta;
 
     if (argc != 3) {
         fprintf(stderr, "Uso: %s <nombre o IP del servidor> <TCP|UDP>\n", argv[0]);
@@ -191,16 +191,6 @@ int main(int argc, char *argv[])
         fprintf(stderr, "La linea Host supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
         return EXIT_FAILURE;
     }
-    longitud = snprintf(peticion, sizeof(peticion),
-                        "%s %s HTTP/1.1\r\n"
-                        "Host: %s\r\n"
-                        "Connection: close\r\n\r\n", METODO_PETICION, RECURSO_PETICION, argv[1]);
-    if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
-        fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
-        return EXIT_FAILURE;
-    }
-    longitud_peticion = (size_t)longitud;
-
     /* Crear unicamente el socket del protocolo seleccionado. */
     sckt_cliente = socket(AF_INET, tipo, 0);
     if (sckt_cliente == -1) {
@@ -238,123 +228,179 @@ int main(int argc, char *argv[])
             goto cerrar;
         }
         printf("[TCP] Conectado a %s:%d\n", argv[1], PUERTO);
-
-        /* Completar los envios parciales, sin transmitir el '\0' de C. */
-        while (total < longitud_peticion) {
-            ssize_t n = send(sckt_cliente, peticion + total, longitud_peticion - total, MSG_NOSIGNAL);
-            if (n == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("send");
-                goto cerrar;
-            }
-            if (n == 0) {
-                fprintf(stderr, "send no pudo avanzar.\n");
-                goto cerrar;
-            }
-            total += (size_t)n;
-        }
-        printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
-
-    } else {
-        ssize_t enviados;
-
-        /* Enviar un unico datagrama, sin el '\0' de C. */
-        enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
-                          (const struct sockaddr *)&direccion, sizeof(direccion));
-        if (enviados == -1) {
-            perror("sendto");
-            goto cerrar;
-        }
-        if ((size_t)enviados != longitud_peticion) {
-            fprintf(stderr, "Envio incompleto del datagrama.\n");
-            goto cerrar;
-        }
-        printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
     }
 
-    total = 0;
-    if (tipo == SOCK_STREAM) {
-        /* Reunir las cabeceras y conservar tambien el cuerpo que llegue con ellas. */
-        while (longitud_cabeceras == 0) {
-            ssize_t n;
+    while (1) {
+        resultado = EXIT_FAILURE;
+        total = 0;
+        longitud_cabeceras = 0;
+        printf("Cliente> ");
+        fflush(stdout);
+        if (fgets(orden, sizeof(orden), stdin) == NULL) {
+            if (ferror(stdin)) {
+                perror("fgets");
+                goto cerrar;
+            }
+            putchar('\n');
+            resultado = EXIT_SUCCESS;
+            break;
+        }
+        if (strchr(orden, '\n') == NULL && !feof(stdin)) {
+            int caracter;
+            /* Descartar el resto de una orden que no cabe, sin enviarla por partes. */
+            while ((caracter = getchar()) != '\n' && caracter != EOF) {
+            }
+            fprintf(stderr, "La orden no cabe en el buffer de entrada.\n");
+            continue;
+        }
+        metodo = strtok(orden, " \t\r\n");
+        recurso = strtok(NULL, " \t\r\n");
+        indicador = strtok(NULL, " \t\r\n");
+        if (metodo == NULL || recurso == NULL ||
+            (indicador != NULL && strcmp(indicador, "k") != 0)) {
+            fprintf(stderr, "Uso: METODO /recurso [k]\n");
+            continue;
+        }
+        /* Dos espacios, HTTP/1.1 y CR-LF ocupan otros 12 bytes. */
+        if (strlen(metodo) + strlen(recurso) + 12 > MAX_LINEA) {
+            fprintf(stderr, "La primera linea HTTP supera los %d bytes.\n", MAX_LINEA);
+            continue;
+        }
+        cerrar_peticion = indicador == NULL;
+        longitud = snprintf(peticion, sizeof(peticion),
+                            "%s %s HTTP/1.1\r\n"
+                            "Host: %s\r\n"
+                            "Connection: %s\r\n\r\n", metodo, recurso, argv[1],
+                            cerrar_peticion ? "close" : "keep-alive");
+        if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
+            fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
+            goto cerrar;
+        }
+        longitud_peticion = (size_t)longitud;
 
-            if (total == TAM_BUFFER) {
-                fprintf(stderr, "El buffer esta lleno antes de completar las cabeceras de respuesta.\n");
-                goto cerrar;
-            }
-            n = recv(sckt_cliente, respuesta + total, TAM_BUFFER - total, 0);
-            if (n == -1) {
-                if (errno == EINTR) {
-                    continue;
+        if (tipo == SOCK_STREAM) {
+            /* Completar los envios parciales, sin transmitir el '\0' de C. */
+            while (total < longitud_peticion) {
+                ssize_t n = send(sckt_cliente, peticion + total, longitud_peticion - total, MSG_NOSIGNAL);
+                if (n == -1) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    perror("send");
+                    goto cerrar;
                 }
-                perror("recv");
+                if (n == 0) {
+                    fprintf(stderr, "send no pudo avanzar.\n");
+                    goto cerrar;
+                }
+                total += (size_t)n;
+            }
+            printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
+
+        } else {
+            ssize_t enviados;
+
+            /* Enviar un unico datagrama, sin el '\0' de C. */
+            enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
+                              (const struct sockaddr *)&direccion, sizeof(direccion));
+            if (enviados == -1) {
+                perror("sendto");
                 goto cerrar;
             }
-            if (n == 0) {
-                fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar las cabeceras.\n");
+            if ((size_t)enviados != longitud_peticion) {
+                fprintf(stderr, "Envio incompleto del datagrama.\n");
                 goto cerrar;
             }
-            total += (size_t)n;
+            printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
+        }
+
+        total = 0;
+        if (tipo == SOCK_STREAM) {
+            /* Reunir las cabeceras y conservar tambien el cuerpo que llegue con ellas. */
+            while (longitud_cabeceras == 0) {
+                ssize_t n;
+
+                if (total == TAM_BUFFER) {
+                    fprintf(stderr, "El buffer esta lleno antes de completar las cabeceras de respuesta.\n");
+                    goto cerrar;
+                }
+                n = recv(sckt_cliente, respuesta + total, TAM_BUFFER - total, 0);
+                if (n == -1) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    perror("recv");
+                    goto cerrar;
+                }
+                if (n == 0) {
+                    fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar las cabeceras.\n");
+                    goto cerrar;
+                }
+                total += (size_t)n;
+                respuesta[total] = '\0';
+                longitud_cabeceras = validar_cabeceras(respuesta, total);
+            }
+        } else {
+            ssize_t recibidos;
+
+            /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
+            recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
+            if (recibidos == -1) {
+                perror("recvfrom");
+                goto cerrar;
+            }
+            if ((size_t)recibidos > TAM_BUFFER) {
+                fprintf(stderr, "La respuesta UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
+                goto cerrar;
+            }
+            total = (size_t)recibidos;
             respuesta[total] = '\0';
             longitud_cabeceras = validar_cabeceras(respuesta, total);
         }
-    } else {
-        ssize_t recibidos;
-
-        /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
-        recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
-        if (recibidos == -1) {
-            perror("recvfrom");
+        if (longitud_cabeceras <= 0) {
+            if (longitud_cabeceras == 0) {
+                fprintf(stderr, "El datagrama contiene cabeceras de respuesta incompletas.\n");
+            }
             goto cerrar;
         }
-        if ((size_t)recibidos > TAM_BUFFER) {
-            fprintf(stderr, "La respuesta UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
+
+        printf("[%s] Respuesta HTTP recibida:\n", argv[2]);
+        if (!interpretar_respuesta(respuesta, (size_t)longitud_cabeceras, &longitud_contenido, &cerrar_respuesta)) {
             goto cerrar;
         }
-        total = (size_t)recibidos;
-        respuesta[total] = '\0';
-        longitud_cabeceras = validar_cabeceras(respuesta, total);
-    }
-    if (longitud_cabeceras <= 0) {
-        if (longitud_cabeceras == 0) {
-            fprintf(stderr, "El datagrama contiene cabeceras de respuesta incompletas.\n");
-        }
-        goto cerrar;
-    }
+        longitud_respuesta = (size_t)longitud_cabeceras + longitud_contenido;
+        if (tipo == SOCK_STREAM) {
+            /* Pedir solo los bytes del cuerpo que todavia faltan, sin esperar al cierre. */
+            while (total < longitud_respuesta) {
+                ssize_t n = recv(sckt_cliente, respuesta + total, longitud_respuesta - total, 0);
 
-    printf("[%s] Respuesta HTTP recibida:\n", argv[2]);
-    if (!interpretar_respuesta(respuesta, (size_t)longitud_cabeceras, &longitud_contenido)) {
-        goto cerrar;
-    }
-    longitud_respuesta = (size_t)longitud_cabeceras + longitud_contenido;
-    if (tipo == SOCK_STREAM) {
-        /* Pedir solo los bytes del cuerpo que todavia faltan, sin esperar al cierre. */
-        while (total < longitud_respuesta) {
-            ssize_t n = recv(sckt_cliente, respuesta + total, longitud_respuesta - total, 0);
-
-            if (n == -1) {
-                if (errno == EINTR) {
-                    continue;
+                if (n == -1) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    perror("recv");
+                    goto cerrar;
                 }
-                perror("recv");
-                goto cerrar;
+                if (n == 0) {
+                    fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar el cuerpo.\n");
+                    goto cerrar;
+                }
+                total += (size_t)n;
+                respuesta[total] = '\0';
             }
-            if (n == 0) {
-                fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar el cuerpo.\n");
-                goto cerrar;
-            }
-            total += (size_t)n;
-            respuesta[total] = '\0';
+        } else if (total != longitud_respuesta) {
+            fprintf(stderr, "El cuerpo del datagrama no coincide con Content-Length.\n");
+            goto cerrar;
         }
-    } else if (total != longitud_respuesta) {
-        fprintf(stderr, "El cuerpo del datagrama no coincide con Content-Length.\n");
-        goto cerrar;
+        printf("\nContenido HTML:\n");
+        fwrite(respuesta + longitud_cabeceras, 1, longitud_contenido, stdout);
+        putchar('\n');
+        resultado = EXIT_SUCCESS;
+        if (cerrar_peticion || cerrar_respuesta) {
+            break;
+        }
     }
-    printf("\nContenido HTML:\n");
-    fwrite(respuesta + longitud_cabeceras, 1, longitud_contenido, stdout);
-    resultado = EXIT_SUCCESS;
+    printf("[%s] Dialogo finalizado.\n", argv[2]);
 
 cerrar:
     if (sckt_cliente != -1 && close(sckt_cliente) == -1) {

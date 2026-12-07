@@ -64,7 +64,8 @@ delimitacion_incorrecta:
 }
 
 /* Interpretacion comun para TCP y UDP; la peticion original permanece intacta. */
-static int interpretar_peticion(const char *peticion, size_t longitud, const char *protocolo, char *metodo_solicitado, char *recurso_solicitado)
+static int interpretar_peticion(const char *peticion, size_t longitud, const char *protocolo,
+                               char *metodo_solicitado, char *recurso_solicitado, int *cerrar_conexion)
 {
     char copia[TAM_BUFFER + 1];
     char *linea, *fin_linea, *metodo, *recurso, *version;
@@ -124,6 +125,8 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
     /* Los campos caben en MAX_LINEA tras validar la longitud de la primera linea. */
     strcpy(metodo_solicitado, metodo);
     strcpy(recurso_solicitado, recurso);
+    /* Sin Connection: close, el dialogo puede continuar por defecto. */
+    *cerrar_conexion = conexion != NULL && strcasecmp(conexion, "close") == 0;
     printf("Protocolo: %s\nMetodo: %s\nRecurso: %s\nVersion HTTP: %s\n"
            "Host: %s\nConnection: %s\n", protocolo, metodo, recurso, version,
            host != NULL ? host : "(no indicado)", conexion != NULL ? conexion : "(no indicada)");
@@ -135,7 +138,7 @@ incorrecta:
 }
 
 /* Construir las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP. */
-static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta)
+static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta, int *cerrar_conexion)
 {
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
     const char *estado = "200 OK";
@@ -147,6 +150,7 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
     if (strcmp(metodo, "GET") != 0) {
         /* Resolver el metodo antes de intentar abrir el recurso. */
         estado = "501 Not Implemented";
+        *cerrar_conexion = 1;
         strcpy(contenido, "<html><body><h1>501 Not Implemented</h1></body></html>");
         longitud_contenido = strlen(contenido);
     } else {
@@ -191,8 +195,9 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
     longitud_cabeceras = snprintf(respuesta, TAM_BUFFER + 1,
                                  "HTTP/1.1 %s\r\n"
                                  "Server: Servidor de Mario\r\n"
-                                 "Connection: close\r\n"
-                                 "Content-Length: %zu\r\n\r\n", estado, longitud_contenido);
+                                 "Connection: %s\r\n"
+                                 "Content-Length: %zu\r\n\r\n", estado,
+                                 *cerrar_conexion ? "close" : "keep-alive", longitud_contenido);
     if (longitud_cabeceras < 0 || (size_t)longitud_cabeceras + longitud_contenido > TAM_BUFFER) {
         fprintf(stderr, "La respuesta HTTP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
         return -1;
@@ -205,69 +210,77 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
 
 static void atender_tcp(int sckt_tcp_conexion)
 {
-    char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
-    size_t total = 0, enviados = 0;
-    int longitud_cabeceras = 0, longitud_respuesta;
+    while (1) {
+        char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
+        size_t total = 0, enviados = 0;
+        int longitud_cabeceras = 0, longitud_respuesta, cerrar_conexion;
 
-    /* Acumular hasta CR-LF CR-LF, incluso si el delimitador llega dividido. */
-    //El bucle termina al recibir el final de las cabeceras
-    while (longitud_cabeceras == 0) {
-        ssize_t n;
+        /* Acumular hasta CR-LF CR-LF, incluso si el delimitador llega dividido. */
+        //El bucle termina al recibir el final de las cabeceras
+        while (longitud_cabeceras == 0) {
+            ssize_t n;
 
-        if (total == TAM_BUFFER) {
-            fprintf(stderr, "[TCP] El buffer esta lleno antes de completar las cabeceras.\n");
-            return;
-        }
-        n = recv(sckt_tcp_conexion, buffer_http + total, TAM_BUFFER - total, 0);
-        if (n == -1) {
-            if (errno == EINTR) {
-                continue;
+            if (total == TAM_BUFFER) {
+                fprintf(stderr, "[TCP] El buffer esta lleno antes de completar las cabeceras.\n");
+                return;
             }
-            perror("recv TCP");
+            n = recv(sckt_tcp_conexion, buffer_http + total, TAM_BUFFER - total, 0);
+            if (n == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                perror("recv TCP");
+                return;
+            }
+            if (n == 0) {
+                if (total != 0) {
+                    fprintf(stderr, "[TCP] El cliente cerro la conexion antes de completar las cabeceras.\n");
+                }
+                return;
+            }
+            total += (size_t)n;
+            buffer_http[total] = '\0';
+            longitud_cabeceras = validar_cabeceras(buffer_http, total);
+        }
+        if (longitud_cabeceras == -1) {
             return;
         }
-        if (n == 0) {
-            fprintf(stderr, "[TCP] El cliente cerro la conexion antes de completar las cabeceras.\n");
-            return;
-        }
-        total += (size_t)n;
+        /* El dialogo es secuencial: interpretar una peticion cada vez. */
+        total = (size_t)longitud_cabeceras;
         buffer_http[total] = '\0';
-        longitud_cabeceras = validar_cabeceras(buffer_http, total);
-    }
-    if (longitud_cabeceras == -1) {
-        return;
-    }
-    /* Atender solo la primera peticion; las conexiones persistentes vendran despues. */
-    total = (size_t)longitud_cabeceras;
-    buffer_http[total] = '\0';
-    if (!interpretar_peticion(buffer_http, total, "TCP", metodo, recurso)) {
-        return;
-    }
-    printf("[TCP] Peticion recibida:\n%s", buffer_http);
+        if (!interpretar_peticion(buffer_http, total, "TCP", metodo, recurso, &cerrar_conexion)) {
+            return;
+        }
+        printf("[TCP] Peticion recibida:\n%s", buffer_http);
 
-    /* Reutilizar el buffer de la peticion para almacenar la respuesta. */
-    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http);
-    if (longitud_respuesta == -1) {
-        return;
-    }
-    /* Enviar las cabeceras y el HTML, completando los envios parciales. */
-    while (enviados < (size_t)longitud_respuesta) {
-        ssize_t n = send(sckt_tcp_conexion, buffer_http + enviados,
-                         (size_t)longitud_respuesta - enviados, MSG_NOSIGNAL);
-        if (n == -1) {
-            if (errno == EINTR) {
-                continue;
+        /* Reutilizar el buffer de la peticion para almacenar la respuesta. */
+        longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion);
+        if (longitud_respuesta == -1) {
+            return;
+        }
+        /* Enviar las cabeceras y el HTML, completando los envios parciales. */
+        while (enviados < (size_t)longitud_respuesta) {
+            ssize_t n = send(sckt_tcp_conexion, buffer_http + enviados,
+                             (size_t)longitud_respuesta - enviados, MSG_NOSIGNAL);
+            if (n == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                perror("send TCP");
+                return;
             }
-            perror("send TCP");
+            if (n == 0) {
+                fprintf(stderr, "[TCP] send no pudo avanzar.\n");
+                return;
+            }
+            enviados += (size_t)n;
+        }
+        printf("[TCP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
+        if (cerrar_conexion) {
             return;
         }
-        if (n == 0) {
-            fprintf(stderr, "[TCP] send no pudo avanzar.\n");
-            return;
-        }
-        enviados += (size_t)n;
+        printf("[TCP] Conexion abierta; esperando otra peticion.\n");
     }
-    printf("[TCP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
 }
 
 static void atender_udp(int sckt_udp)
@@ -276,7 +289,7 @@ static void atender_udp(int sckt_udp)
     socklen_t longitud_cliente = sizeof(cliente);
     char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
     ssize_t recibidos, enviados;
-    int longitud_cabeceras, longitud_respuesta;
+    int longitud_cabeceras, longitud_respuesta, cerrar_conexion;
 
     /* Recibir un datagrama y obtener la direccion y puerto del cliente.
      * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer. */
@@ -297,12 +310,13 @@ static void atender_udp(int sckt_udp)
         return;
     }
     if (longitud_cabeceras == -1 ||
-        !interpretar_peticion(buffer_http, (size_t)longitud_cabeceras, "UDP", metodo, recurso)) {
+        !interpretar_peticion(buffer_http, (size_t)longitud_cabeceras, "UDP", metodo, recurso, &cerrar_conexion)) {
         return;
     }
     printf("[UDP] Peticion recibida:\n%s", buffer_http);
 
-    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http);
+    /* Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor. */
+    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion);
     if (longitud_respuesta == -1) {
         return;
     }
@@ -392,6 +406,7 @@ int main(void)
                 if (close(sckt_tcp_conexion) == -1) {
                     perror("close conexion TCP");
                 }
+                printf("[TCP] Conexion finalizada.\n");
             }
         }
 
