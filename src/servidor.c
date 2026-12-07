@@ -142,7 +142,7 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
 {
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
     const char *estado = "200 OK";
-    FILE *archivo;
+    FILE *archivo = NULL;
     size_t longitud_contenido;
     int longitud_ruta, longitud_cabeceras, error_lectura;
 
@@ -155,25 +155,23 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
         longitud_contenido = strlen(contenido);
     } else {
         /* Admitir /nombre sin subdirectorios ni los nombres especiales "." y "..". */
-        if (recurso[0] != '/' || recurso[1] == '\0' ||
-            strchr(recurso + 1, '/') != NULL || strchr(recurso + 1, '\\') != NULL ||
-            strcmp(recurso + 1, ".") == 0 || strcmp(recurso + 1, "..") == 0) {
-            fprintf(stderr, "Recurso no valido: use /nombre dentro de www.\n");
-            return -1;
-        }
-        //Se especifica la ruta del archivo a abrir
-        longitud_ruta = snprintf(ruta, sizeof(ruta), "www%s", recurso);
-        if (longitud_ruta < 0 || (size_t)longitud_ruta >= sizeof(ruta)) {
-            fprintf(stderr, "La ruta del recurso no cabe en el buffer.\n");
-            return -1;
-        }
-        archivo = fopen(ruta, "rb");
-        if (archivo == NULL) {
-            /* Solo la ausencia del archivo genera un 404. */
-            if (errno != ENOENT) {
+        if (recurso[0] == '/' && recurso[1] != '\0' &&
+            strchr(recurso + 1, '/') == NULL && strchr(recurso + 1, '\\') == NULL &&
+            strcmp(recurso + 1, ".") != 0 && strcmp(recurso + 1, "..") != 0) {
+            //Se especifica la ruta del archivo a abrir
+            longitud_ruta = snprintf(ruta, sizeof(ruta), "www%s", recurso);
+            if (longitud_ruta < 0 || (size_t)longitud_ruta >= sizeof(ruta)) {
+                fprintf(stderr, "La ruta del recurso no cabe en el buffer.\n");
+                return -1;
+            }
+            archivo = fopen(ruta, "rb");
+            if (archivo == NULL && errno != ENOENT) {
                 perror(ruta);
                 return -1;
             }
+        }
+        if (archivo == NULL) {
+            /* El mismo 404 sirve para recursos no permitidos y archivos ausentes. */
             estado = "404 Not Found";
             strcpy(contenido, "<html><body><h1>404 Not Found</h1></body></html>");
             longitud_contenido = strlen(contenido);
