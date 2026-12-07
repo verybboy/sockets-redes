@@ -64,8 +64,7 @@ delimitacion_incorrecta:
 }
 
 /* Interpretacion comun para TCP y UDP; la peticion original permanece intacta. */
-static int interpretar_peticion(const char *peticion, size_t longitud, const char *protocolo,
-                               char *metodo_solicitado, char *recurso_solicitado)
+static int interpretar_peticion(const char *peticion, size_t longitud, const char *protocolo, char *metodo_solicitado, char *recurso_solicitado)
 {
     char copia[TAM_BUFFER + 1];
     char *linea, *fin_linea, *metodo, *recurso, *version;
@@ -135,58 +134,72 @@ incorrecta:
     return 0;
 }
 
-/* Leer el HTML y construir una respuesta 200 comun para TCP y UDP. */
+/* Construir las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP. */
 static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta)
 {
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
+    const char *estado = "200 OK";
     FILE *archivo;
     size_t longitud_recurso = strlen(recurso), longitud_contenido;
     int longitud_ruta, longitud_cabeceras, error_lectura;
 
+    // CONTROL DEL METODO Y DEL RECURSO (El archivo .html)
     if (strcmp(metodo, "GET") != 0) {
-        fprintf(stderr, "Metodo no implementado en esta fase: %s\n", metodo);
-        return -1;
-    }
-    /* Admitir solo /nombre.html, sin subdirectorios ni rutas fuera de www. */
-    if (longitud_recurso <= 6 || recurso[0] != '/' ||
-        strchr(recurso + 1, '/') != NULL || strchr(recurso + 1, '\\') != NULL ||
-        strcmp(recurso + longitud_recurso - 5, ".html") != 0) {
-        fprintf(stderr, "Recurso no valido: use /nombre.html dentro de www.\n");
-        return -1;
-    }
-    longitud_ruta = snprintf(ruta, sizeof(ruta), "www%s", recurso);
-    if (longitud_ruta < 0 || (size_t)longitud_ruta >= sizeof(ruta)) {
-        fprintf(stderr, "La ruta del recurso no cabe en el buffer.\n");
-        return -1;
-    }
-    archivo = fopen(ruta, "rb");
-    if (archivo == NULL) {
-        perror(ruta);
-        return -1;
-    }
-    longitud_contenido = fread(contenido, 1, sizeof(contenido), archivo);
-    error_lectura = ferror(archivo);
-    if (fclose(archivo) == EOF) {
-        perror("fclose");
-        return -1;
-    }
-    if (error_lectura) {
-        fprintf(stderr, "Error al leer el archivo %s.\n", ruta);
-        return -1;
+        /* Resolver el metodo antes de intentar abrir el recurso. */
+        estado = "501 Not Implemented";
+        strcpy(contenido, "<html><body><h1>501 Not Implemented</h1></body></html>");
+        longitud_contenido = strlen(contenido);
+    } else {
+        /* Admitir solo /nombre.html, sin subdirectorios ni rutas fuera de www. */
+        if (longitud_recurso <= 6 || recurso[0] != '/' ||
+            strchr(recurso + 1, '/') != NULL || strchr(recurso + 1, '\\') != NULL ||
+            strcmp(recurso + longitud_recurso - 5, ".html") != 0) {
+            fprintf(stderr, "Recurso no valido: use /nombre.html dentro de www.\n");
+            return -1;
+        }
+        //Se especifica la ruta del archivo a abrir
+        longitud_ruta = snprintf(ruta, sizeof(ruta), "www%s", recurso);
+        if (longitud_ruta < 0 || (size_t)longitud_ruta >= sizeof(ruta)) {
+            fprintf(stderr, "La ruta del recurso no cabe en el buffer.\n");
+            return -1;
+        }
+        archivo = fopen(ruta, "rb");
+        if (archivo == NULL) {
+            /* Solo la ausencia del archivo genera un 404. */
+            if (errno != ENOENT) {
+                perror(ruta);
+                return -1;
+            }
+            estado = "404 Not Found";
+            strcpy(contenido, "<html><body><h1>404 Not Found</h1></body></html>");
+            longitud_contenido = strlen(contenido);
+        } else {
+            longitud_contenido = fread(contenido, 1, sizeof(contenido), archivo);
+            error_lectura = ferror(archivo);
+            if (fclose(archivo) == EOF) {
+                perror("fclose");
+                return -1;
+            }
+            if (error_lectura) {
+                fprintf(stderr, "Error al leer el archivo %s.\n", ruta);
+                return -1;
+            }
+        }
     }
 
-    /* Content-Length cuenta solo los bytes del archivo, leido en modo binario. */
+    /* Content-Length cuenta los bytes del cuerpo, tanto del archivo como del error. */
     longitud_cabeceras = snprintf(respuesta, TAM_BUFFER + 1,
-                                 "HTTP/1.1 200 OK\r\n"
+                                 "HTTP/1.1 %s\r\n"
                                  "Server: Servidor de Mario\r\n"
                                  "Connection: close\r\n"
-                                 "Content-Length: %zu\r\n\r\n", longitud_contenido);
+                                 "Content-Length: %zu\r\n\r\n", estado, longitud_contenido);
     if (longitud_cabeceras < 0 || (size_t)longitud_cabeceras + longitud_contenido > TAM_BUFFER) {
         fprintf(stderr, "La respuesta HTTP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
         return -1;
     }
     memcpy(respuesta + longitud_cabeceras, contenido, longitud_contenido);
     respuesta[longitud_cabeceras + longitud_contenido] = '\0';
+    printf("Respuesta HTTP generada: %s\n", estado);
     return longitud_cabeceras + (int)longitud_contenido;
 }
 

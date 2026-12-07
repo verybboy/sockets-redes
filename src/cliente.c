@@ -13,6 +13,9 @@
 #define PUERTO 10938
 #define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
 #define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
+/* Cambiar estas constantes para probar otras peticiones. */
+#define METODO_PETICION "GET"
+#define RECURSO_PETICION "/index.html"
 
 int main(int argc, char *argv[])
 {
@@ -45,9 +48,9 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     longitud = snprintf(peticion, sizeof(peticion),
-                        "GET /index.html HTTP/1.1\r\n"
+                        "%s %s HTTP/1.1\r\n"
                         "Host: %s\r\n"
-                        "Connection: close\r\n\r\n", argv[1]);
+                        "Connection: close\r\n\r\n", METODO_PETICION, RECURSO_PETICION, argv[1]);
     if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
         fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
         return EXIT_FAILURE;
