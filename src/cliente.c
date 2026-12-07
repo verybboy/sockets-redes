@@ -11,19 +11,20 @@
 #include <unistd.h>
 
 #define PUERTO 10938
-#define TAM_BUFFER 1024
+#define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
+#define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
 
 int main(int argc, char *argv[])
 {
-    int s = -1;
+    int sckt_cliente = -1;
     int resultado = EXIT_FAILURE;
     int tipo;
     struct sockaddr_in direccion_local = {0}, direccion = {0};
     struct addrinfo hints = {0}, *res;
-    const char mensaje[] = "Hola servidor";
-    char respuesta[TAM_BUFFER];
+    char peticion[TAM_BUFFER + 1], respuesta[TAM_BUFFER + 1];
+    size_t longitud_peticion;
     size_t total = 0;
-    int errcode;
+    int errcode, longitud;
 
     if (argc != 3) {
         fprintf(stderr, "Uso: %s <nombre o IP del servidor> <TCP|UDP>\n", argv[0]);
@@ -38,9 +39,24 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* La linea Host ocupa seis bytes de prefijo y otros dos de CR-LF. */
+    if (strlen(argv[1]) > MAX_LINEA - 8) {
+        fprintf(stderr, "La linea Host supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
+        return EXIT_FAILURE;
+    }
+    longitud = snprintf(peticion, sizeof(peticion),
+                        "GET /index.html HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "Connection: close\r\n\r\n", argv[1]);
+    if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
+        fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
+        return EXIT_FAILURE;
+    }
+    longitud_peticion = (size_t)longitud;
+
     /* Crear unicamente el socket del protocolo seleccionado. */
-    s = socket(AF_INET, tipo, 0);
-    if (s == -1) {
+    sckt_cliente = socket(AF_INET, tipo, 0);
+    if (sckt_cliente == -1) {
         perror("socket");
         goto cerrar;
     }
@@ -50,7 +66,7 @@ int main(int argc, char *argv[])
         direccion_local.sin_family = AF_INET;
         direccion_local.sin_addr.s_addr = INADDR_ANY;
         direccion_local.sin_port = htons(0);
-        if (bind(s, (const struct sockaddr *)&direccion_local, sizeof(direccion_local)) == -1) {
+        if (bind(sckt_cliente, (const struct sockaddr *)&direccion_local, sizeof(direccion_local)) == -1) {
             perror("bind");
             goto cerrar;
         }
@@ -70,15 +86,15 @@ int main(int argc, char *argv[])
     freeaddrinfo(res);
 
     if (tipo == SOCK_STREAM) {
-        if (connect(s, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) {
+        if (connect(sckt_cliente, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) {
             perror("connect");
             goto cerrar;
         }
         printf("[TCP] Conectado a %s:%d\n", argv[1], PUERTO);
 
         /* Completar los envios parciales, sin transmitir el '\0' de C. */
-        while (total < sizeof(mensaje) - 1) {
-            ssize_t n = send(s, mensaje + total, sizeof(mensaje) - 1 - total, MSG_NOSIGNAL);
+        while (total < longitud_peticion) {
+            ssize_t n = send(sckt_cliente, peticion + total, longitud_peticion - total, MSG_NOSIGNAL);
             if (n == -1) {
                 if (errno == EINTR) {
                     continue;
@@ -92,12 +108,19 @@ int main(int argc, char *argv[])
             }
             total += (size_t)n;
         }
-        printf("[TCP] Enviado: %s\n", mensaje);
+        printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
 
-        /* El eco tiene la misma longitud que el mensaje enviado. */
+        /* Reunir el eco hasta CR-LF CR-LF, aunque llegue dividido. */
         total = 0;
-        while (total < sizeof(mensaje) - 1) {
-            ssize_t n = recv(s, respuesta + total, sizeof(mensaje) - 1 - total, 0);
+        respuesta[0] = '\0';
+        while (strstr(respuesta, "\r\n\r\n") == NULL) {
+            ssize_t n;
+
+            if (total == TAM_BUFFER) {
+                fprintf(stderr, "El buffer esta lleno antes de completar las cabeceras del eco.\n");
+                goto cerrar;
+            }
+            n = recv(sckt_cliente, respuesta + total, TAM_BUFFER - total, 0);
             if (n == -1) {
                 if (errno == EINTR) {
                     continue;
@@ -106,45 +129,49 @@ int main(int argc, char *argv[])
                 goto cerrar;
             }
             if (n == 0) {
-                fprintf(stderr, "El servidor cerro la conexion antes de completar la respuesta.\n");
+                fprintf(stderr, "El servidor cerro la conexion antes de completar las cabeceras del eco.\n");
                 goto cerrar;
             }
             total += (size_t)n;
+            respuesta[total] = '\0';
         }
-        respuesta[total] = '\0';
     } else {
         ssize_t enviados, recibidos;
 
         /* Enviar un unico datagrama, sin el '\0' de C. */
-        enviados = sendto(s, mensaje, sizeof(mensaje) - 1, 0,
+        enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
                           (const struct sockaddr *)&direccion, sizeof(direccion));
         if (enviados == -1) {
             perror("sendto");
             goto cerrar;
         }
-        if ((size_t)enviados != sizeof(mensaje) - 1) {
+        if ((size_t)enviados != longitud_peticion) {
             fprintf(stderr, "Envio incompleto del datagrama.\n");
             goto cerrar;
         }
-        printf("[UDP] Enviado a %s:%d: %s\n", argv[1], PUERTO, mensaje);
+        printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
 
         /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
-        recibidos = recvfrom(s, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
+        recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
         if (recibidos == -1) {
             perror("recvfrom");
             goto cerrar;
         }
-        if ((size_t)recibidos >= sizeof(respuesta)) {
-            fprintf(stderr, "El datagrama recibido no cabe en el buffer.\n");
+        if ((size_t)recibidos > TAM_BUFFER) {
+            fprintf(stderr, "El eco UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
             goto cerrar;
         }
         respuesta[recibidos] = '\0';
+        if (strstr(respuesta, "\r\n\r\n") == NULL) {
+            fprintf(stderr, "El datagrama contiene un eco HTTP incompleto.\n");
+            goto cerrar;
+        }
     }
-    printf("[%s] Recibido: %s\n", argv[2], respuesta);
+    printf("[%s] Eco HTTP recibido:\n%s", argv[2], respuesta);
     resultado = EXIT_SUCCESS;
 
 cerrar:
-    if (s != -1 && close(s) == -1) {
+    if (sckt_cliente != -1 && close(sckt_cliente) == -1) {
         perror("close");
         resultado = EXIT_FAILURE;
     }
