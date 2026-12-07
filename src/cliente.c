@@ -110,17 +110,12 @@ int main(int argc, char *argv[])
         }
         printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
 
-        /* Reunir el eco hasta CR-LF CR-LF, aunque llegue dividido. */
+        /* Recibir hasta el cierre e imprimir cada bloque, incluido el cuerpo HTML. */
         total = 0;
-        respuesta[0] = '\0';
-        while (strstr(respuesta, "\r\n\r\n") == NULL) {
-            ssize_t n;
+        printf("[TCP] Respuesta HTTP recibida:\n");
+        while (1) {
+            ssize_t n = recv(sckt_cliente, respuesta, sizeof(respuesta) - 1, 0);
 
-            if (total == TAM_BUFFER) {
-                fprintf(stderr, "El buffer esta lleno antes de completar las cabeceras del eco.\n");
-                goto cerrar;
-            }
-            n = recv(sckt_cliente, respuesta + total, TAM_BUFFER - total, 0);
             if (n == -1) {
                 if (errno == EINTR) {
                     continue;
@@ -129,11 +124,14 @@ int main(int argc, char *argv[])
                 goto cerrar;
             }
             if (n == 0) {
-                fprintf(stderr, "El servidor cerro la conexion antes de completar las cabeceras del eco.\n");
-                goto cerrar;
+                break;
             }
             total += (size_t)n;
-            respuesta[total] = '\0';
+            fwrite(respuesta, 1, (size_t)n, stdout);
+        }
+        if (total == 0) {
+            fprintf(stderr, "El servidor cerro la conexion sin enviar una respuesta HTTP.\n");
+            goto cerrar;
         }
     } else {
         ssize_t enviados, recibidos;
@@ -158,16 +156,12 @@ int main(int argc, char *argv[])
             goto cerrar;
         }
         if ((size_t)recibidos > TAM_BUFFER) {
-            fprintf(stderr, "El eco UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
+            fprintf(stderr, "La respuesta UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
             goto cerrar;
         }
-        respuesta[recibidos] = '\0';
-        if (strstr(respuesta, "\r\n\r\n") == NULL) {
-            fprintf(stderr, "El datagrama contiene un eco HTTP incompleto.\n");
-            goto cerrar;
-        }
+        printf("[UDP] Respuesta HTTP recibida:\n");
+        fwrite(respuesta, 1, (size_t)recibidos, stdout);
     }
-    printf("[%s] Eco HTTP recibido:\n%s", argv[2], respuesta);
     resultado = EXIT_SUCCESS;
 
 cerrar:
