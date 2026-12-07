@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #define PUERTO 10938
@@ -359,8 +361,17 @@ int main(void)
 {
     int sckt_tcp_escucha = -1, sckt_udp = -1;
     struct sockaddr_in direccion = {0};
+    struct sigaction accion_hijos = {0};
     fd_set descriptores_lectura;
     int sckt_mayor;
+
+    /* Como en el ejemplo, evitar zombies sin esperar a cada hijo. */
+    accion_hijos.sa_handler = SIG_IGN;
+    sigemptyset(&accion_hijos.sa_mask);
+    if (sigaction(SIGCHLD, &accion_hijos, NULL) == -1) {
+        perror("sigaction SIGCHLD");
+        goto cerrar;
+    }
 
     /* Crear los sockets TCP y UDP. */
     sckt_tcp_escucha = socket(AF_INET, SOCK_STREAM, 0);
@@ -414,6 +425,7 @@ int main(void)
 
         if (FD_ISSET(sckt_tcp_escucha, &descriptores_lectura)) {
             int sckt_tcp_conexion;
+            pid_t pid_hijo;
 
             do {
                 sckt_tcp_conexion = accept(sckt_tcp_escucha, NULL, NULL);
@@ -422,12 +434,33 @@ int main(void)
                 perror("accept TCP");
             } else {
                 printf("[TCP] Cliente conectado.\n");
-                atender_tcp(sckt_tcp_conexion);
+                /* Vaciar la salida antes de heredar sus buffers mediante fork. */
+                fflush(NULL);
+                pid_hijo = fork();
+                if (pid_hijo == -1) {
+                    perror("fork TCP");
+                } else if (pid_hijo == 0) {
+                    /* El hijo solo necesita el socket de esta conexion TCP. */
+                    if (close(sckt_tcp_escucha) == -1) {
+                        perror("close escucha TCP en hijo");
+                    }
+                    if (close(sckt_udp) == -1) {
+                        perror("close UDP en hijo");
+                    }
+                    atender_tcp(sckt_tcp_conexion);
+                    if (close(sckt_tcp_conexion) == -1) {
+                        perror("close conexion TCP");
+                    }
+                    printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid());
+                    exit(EXIT_SUCCESS);
+                } else {
+                    /* El padre vuelve a select mientras el hijo atiende el dialogo. */
+                    printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo);
+                }
                 /* Cerrar solo la conexion; el socket de escucha sigue abierto. */
                 if (close(sckt_tcp_conexion) == -1) {
                     perror("close conexion TCP");
                 }
-                printf("[TCP] Conexion finalizada.\n");
             }
         }
 
