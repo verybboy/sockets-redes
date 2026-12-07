@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +18,149 @@
 #define METODO_PETICION "GET"
 #define RECURSO_PETICION "/index.html"
 
+/* Igual que en el servidor: bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
+static int validar_cabeceras(const char *respuesta, size_t longitud)
+{
+    size_t inicio_linea = 0, i;
+
+    for (i = 0; i < longitud; i++) {
+        if (respuesta[i] == '\r') {
+            if (i - inicio_linea + 2 > MAX_LINEA) {
+                goto linea_larga;
+            }
+            if (i + 1 == longitud) {
+                return 0;
+            }
+            if (respuesta[i + 1] != '\n') {
+                goto delimitacion_incorrecta;
+            }
+            if (i == inicio_linea && inicio_linea > 0) {
+                return (int)(i + 2);
+            }
+            i++;
+            inicio_linea = i + 1;
+        } else {
+            if (respuesta[i] == '\n') {
+                goto delimitacion_incorrecta;
+            }
+            if (i - inicio_linea + 1 > MAX_LINEA - 2) {
+                goto linea_larga;
+            }
+        }
+    }
+    return 0;
+
+linea_larga:
+    fprintf(stderr, "Una linea de respuesta supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
+    return -1;
+
+delimitacion_incorrecta:
+    fprintf(stderr, "Las cabeceras de respuesta deben terminar con CR-LF.\n");
+    return -1;
+}
+
+/* Interpretar las cabeceras una sola vez, tanto para TCP como para UDP. */
+static int interpretar_respuesta(const char *respuesta, size_t longitud_cabeceras,
+                                size_t *longitud_contenido)
+{
+    char copia[TAM_BUFFER + 1];
+    char *linea, *fin_linea, *version, *codigo_estado, *descripcion_estado;
+    char *servidor = NULL, *conexion = NULL, *cabecera_keep_alive = NULL;
+    int longitud_encontrada = 0;
+
+    memcpy(copia, respuesta, longitud_cabeceras);
+    copia[longitud_cabeceras] = '\0';
+    linea = copia;
+    fin_linea = strstr(linea, "\r\n");
+    if (fin_linea == NULL) {
+        goto incorrecta;
+    }
+    *fin_linea = '\0';
+    version = strtok(linea, " \t");
+    codigo_estado = strtok(NULL, " \t");
+    /* La descripcion ocupa el resto de la linea y puede contener espacios. */
+    descripcion_estado = strtok(NULL, "\r\n");
+    if (version == NULL || codigo_estado == NULL || descripcion_estado == NULL) {
+        goto incorrecta;
+    }
+    while (*descripcion_estado == ' ' || *descripcion_estado == '\t') {
+        descripcion_estado++;
+    }
+    if (*descripcion_estado == '\0') {
+        goto incorrecta;
+    }
+
+    linea = fin_linea + 2;
+    while (*linea != '\0') {
+        char *valor, *fin_valor;
+
+        fin_linea = strstr(linea, "\r\n");
+        if (fin_linea == NULL) {
+            goto incorrecta;
+        }
+        if (fin_linea == linea) {
+            break;
+        }
+        *fin_linea = '\0';
+        valor = strchr(linea, ':');
+        if (valor == NULL || valor == linea) {
+            goto incorrecta;
+        }
+        *valor++ = '\0';
+        while (*valor == ' ' || *valor == '\t') {
+            valor++;
+        }
+        fin_valor = valor + strlen(valor);
+        while (fin_valor > valor && (fin_valor[-1] == ' ' || fin_valor[-1] == '\t')) {
+            *--fin_valor = '\0';
+        }
+        if (strcasecmp(linea, "Server") == 0) {
+            servidor = valor;
+        } else if (strcasecmp(linea, "Connection") == 0) {
+            conexion = valor;
+        } else if (strcasecmp(linea, "Keep-Alive") == 0) {
+            cabecera_keep_alive = valor;
+        } else if (strcasecmp(linea, "Content-Length") == 0) {
+            char *fin_numero;
+            unsigned long valor_longitud;
+
+            if (*valor < '0' || *valor > '9') {
+                goto longitud_incorrecta;
+            }
+            errno = 0;
+            valor_longitud = strtoul(valor, &fin_numero, 10);
+            if (errno == ERANGE || *fin_numero != '\0' ||
+                valor_longitud > TAM_BUFFER - longitud_cabeceras) {
+                goto longitud_incorrecta;
+            }
+            *longitud_contenido = (size_t)valor_longitud;
+            longitud_encontrada = 1;
+        }
+
+        linea = fin_linea + 2;
+    }
+    if (!longitud_encontrada) {
+        fprintf(stderr, "La respuesta no incluye Content-Length.\n");
+        return 0;
+    }
+    printf("Version HTTP: %s\nCodigo de estado: %s\nEstado: %s\nServer: %s\nConnection: %s\n",
+           version, codigo_estado, descripcion_estado,
+           servidor != NULL ? servidor : "(no indicado)", conexion != NULL ? conexion : "(no indicada)");
+    if (cabecera_keep_alive != NULL) {
+        printf("Keep-Alive: %s\n", cabecera_keep_alive);
+    }
+    printf("Content-Length: %zu\n", *longitud_contenido);
+    return 1;
+
+longitud_incorrecta:
+    fprintf(stderr, "Content-Length no es valido o el cuerpo no cabe en el buffer.\n");
+    return 0;
+
+incorrecta:
+    fprintf(stderr, "Respuesta HTTP incorrecta: linea de estado o cabeceras no validas.\n");
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     int sckt_cliente = -1;
@@ -25,9 +169,9 @@ int main(int argc, char *argv[])
     struct sockaddr_in direccion_local = {0}, direccion = {0};
     struct addrinfo hints = {0}, *res;
     char peticion[TAM_BUFFER + 1], respuesta[TAM_BUFFER + 1];
-    size_t longitud_peticion;
+    size_t longitud_peticion, longitud_contenido, longitud_respuesta;
     size_t total = 0;
-    int errcode, longitud;
+    int errcode, longitud, longitud_cabeceras = 0;
 
     if (argc != 3) {
         fprintf(stderr, "Uso: %s <nombre o IP del servidor> <TCP|UDP>\n", argv[0]);
@@ -113,31 +257,8 @@ int main(int argc, char *argv[])
         }
         printf("[TCP] Peticion HTTP enviada:\n%s", peticion);
 
-        /* Recibir hasta el cierre e imprimir cada bloque, incluido el cuerpo HTML. */
-        total = 0;
-        printf("[TCP] Respuesta HTTP recibida:\n");
-        while (1) {
-            ssize_t n = recv(sckt_cliente, respuesta, sizeof(respuesta) - 1, 0);
-
-            if (n == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("recv");
-                goto cerrar;
-            }
-            if (n == 0) {
-                break;
-            }
-            total += (size_t)n;
-            fwrite(respuesta, 1, (size_t)n, stdout);
-        }
-        if (total == 0) {
-            fprintf(stderr, "El servidor cerro la conexion sin enviar una respuesta HTTP.\n");
-            goto cerrar;
-        }
     } else {
-        ssize_t enviados, recibidos;
+        ssize_t enviados;
 
         /* Enviar un unico datagrama, sin el '\0' de C. */
         enviados = sendto(sckt_cliente, peticion, longitud_peticion, 0,
@@ -151,6 +272,36 @@ int main(int argc, char *argv[])
             goto cerrar;
         }
         printf("[UDP] Peticion HTTP enviada a %s:%d:\n%s", argv[1], PUERTO, peticion);
+    }
+
+    total = 0;
+    if (tipo == SOCK_STREAM) {
+        /* Reunir las cabeceras y conservar tambien el cuerpo que llegue con ellas. */
+        while (longitud_cabeceras == 0) {
+            ssize_t n;
+
+            if (total == TAM_BUFFER) {
+                fprintf(stderr, "El buffer esta lleno antes de completar las cabeceras de respuesta.\n");
+                goto cerrar;
+            }
+            n = recv(sckt_cliente, respuesta + total, TAM_BUFFER - total, 0);
+            if (n == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                perror("recv");
+                goto cerrar;
+            }
+            if (n == 0) {
+                fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar las cabeceras.\n");
+                goto cerrar;
+            }
+            total += (size_t)n;
+            respuesta[total] = '\0';
+            longitud_cabeceras = validar_cabeceras(respuesta, total);
+        }
+    } else {
+        ssize_t recibidos;
 
         /* Esperar la respuesta; MSG_TRUNC permite detectar si no cabe. */
         recibidos = recvfrom(sckt_cliente, respuesta, sizeof(respuesta) - 1, MSG_TRUNC, NULL, NULL);
@@ -162,9 +313,47 @@ int main(int argc, char *argv[])
             fprintf(stderr, "La respuesta UDP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
             goto cerrar;
         }
-        printf("[UDP] Respuesta HTTP recibida:\n");
-        fwrite(respuesta, 1, (size_t)recibidos, stdout);
+        total = (size_t)recibidos;
+        respuesta[total] = '\0';
+        longitud_cabeceras = validar_cabeceras(respuesta, total);
     }
+    if (longitud_cabeceras <= 0) {
+        if (longitud_cabeceras == 0) {
+            fprintf(stderr, "El datagrama contiene cabeceras de respuesta incompletas.\n");
+        }
+        goto cerrar;
+    }
+
+    printf("[%s] Respuesta HTTP recibida:\n", argv[2]);
+    if (!interpretar_respuesta(respuesta, (size_t)longitud_cabeceras, &longitud_contenido)) {
+        goto cerrar;
+    }
+    longitud_respuesta = (size_t)longitud_cabeceras + longitud_contenido;
+    if (tipo == SOCK_STREAM) {
+        /* Pedir solo los bytes del cuerpo que todavia faltan, sin esperar al cierre. */
+        while (total < longitud_respuesta) {
+            ssize_t n = recv(sckt_cliente, respuesta + total, longitud_respuesta - total, 0);
+
+            if (n == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                perror("recv");
+                goto cerrar;
+            }
+            if (n == 0) {
+                fprintf(stderr, "Respuesta incompleta: el servidor cerro antes de terminar el cuerpo.\n");
+                goto cerrar;
+            }
+            total += (size_t)n;
+            respuesta[total] = '\0';
+        }
+    } else if (total != longitud_respuesta) {
+        fprintf(stderr, "El cuerpo del datagrama no coincide con Content-Length.\n");
+        goto cerrar;
+    }
+    printf("\nContenido HTML:\n");
+    fwrite(respuesta + longitud_cabeceras, 1, longitud_contenido, stdout);
     resultado = EXIT_SUCCESS;
 
 cerrar:
