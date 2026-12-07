@@ -1,5 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -10,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PUERTO 10938
@@ -141,9 +144,58 @@ incorrecta:
     return 0;
 }
 
+/* Compartir el registro entre TCP y UDP, abriendo el fichero solo para cada linea. */
+static void registrar_peticion(const struct sockaddr_in *cliente, const char *protocolo,
+                               const char *recurso, const char *resultado_peticion)
+{
+    char direccion_ip[INET_ADDRSTRLEN], nombre_host[NI_MAXHOST], fecha[32], linea[TAM_BUFFER];
+    time_t ahora = time(NULL);
+    struct tm *hora_local;
+    int descriptor_log, longitud;
+    ssize_t escritos;
+
+    if (inet_ntop(AF_INET, &cliente->sin_addr, direccion_ip, sizeof(direccion_ip)) == NULL) {
+        perror("inet_ntop");
+        return;
+    }
+    if (getnameinfo((const struct sockaddr *)cliente, sizeof(*cliente),
+                    nombre_host, sizeof(nombre_host), NULL, 0, 0) != 0) {
+        strcpy(nombre_host, direccion_ip);
+    }
+    hora_local = ahora == (time_t)-1 ? NULL : localtime(&ahora);
+    if (hora_local == NULL || strftime(fecha, sizeof(fecha), "%d/%m/%Y %H:%M:%S", hora_local) == 0) {
+        fprintf(stderr, "No se pudo obtener la fecha para peticiones.log.\n");
+        return;
+    }
+    longitud = snprintf(linea, sizeof(linea), "%s | %s | %s | %s | %u | %s | %s\n",
+                        fecha, nombre_host, direccion_ip, protocolo,
+                        (unsigned)ntohs(cliente->sin_port), recurso, resultado_peticion);
+    if (longitud < 0 || (size_t)longitud >= sizeof(linea)) {
+        fprintf(stderr, "La linea de peticiones.log no cabe en el buffer.\n");
+        return;
+    }
+    descriptor_log = open("peticiones.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (descriptor_log == -1) {
+        perror("peticiones.log");
+        return;
+    }
+    /* O_APPEND y un unico write evitan mezclar las lineas de distintos procesos en Linux. */
+    do {
+        escritos = write(descriptor_log, linea, (size_t)longitud);
+    } while (escritos == -1 && errno == EINTR);
+    if (escritos == -1) {
+        perror("write peticiones.log");
+    } else if (escritos != longitud) {
+        fprintf(stderr, "Escritura incompleta en peticiones.log.\n");
+    }
+    if (close(descriptor_log) == -1) {
+        perror("close peticiones.log");
+    }
+}
+
 /* Construir las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP. */
 static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta,
-                              int *cerrar_conexion, int tipo)
+                              int *cerrar_conexion, int tipo, const char **resultado_peticion)
 {
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
     char cabecera_keep_alive[64] = "";
@@ -167,11 +219,13 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
             //Se especifica la ruta del archivo a abrir
             longitud_ruta = snprintf(ruta, sizeof(ruta), "www%s", recurso);
             if (longitud_ruta < 0 || (size_t)longitud_ruta >= sizeof(ruta)) {
+                *resultado_peticion = "Error: la ruta del recurso no cabe en el buffer";
                 fprintf(stderr, "La ruta del recurso no cabe en el buffer.\n");
                 return -1;
             }
             archivo = fopen(ruta, "rb");
             if (archivo == NULL && errno != ENOENT) {
+                *resultado_peticion = "Error al abrir el archivo";
                 perror(ruta);
                 return -1;
             }
@@ -185,10 +239,12 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
             longitud_contenido = fread(contenido, 1, sizeof(contenido), archivo);
             error_lectura = ferror(archivo);
             if (fclose(archivo) == EOF) {
+                *resultado_peticion = "Error al cerrar el archivo";
                 perror("fclose");
                 return -1;
             }
             if (error_lectura) {
+                *resultado_peticion = "Error al leer el archivo";
                 fprintf(stderr, "Error al leer el archivo %s.\n", ruta);
                 return -1;
             }
@@ -210,16 +266,18 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
                                  *cerrar_conexion ? "close" : "keep-alive",
                                  cabecera_keep_alive, longitud_contenido);
     if (longitud_cabeceras < 0 || (size_t)longitud_cabeceras + longitud_contenido > TAM_BUFFER) {
+        *resultado_peticion = "Error: la respuesta HTTP no cabe en el buffer";
         fprintf(stderr, "La respuesta HTTP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
         return -1;
     }
     memcpy(respuesta + longitud_cabeceras, contenido, longitud_contenido);
     respuesta[longitud_cabeceras + longitud_contenido] = '\0';
+    *resultado_peticion = estado;
     printf("Respuesta HTTP generada: %s\n", estado);
     return longitud_cabeceras + (int)longitud_contenido;
 }
 
-static void atender_tcp(int sckt_tcp_conexion)
+static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente)
 {
     struct timeval tiempo_espera = {TIEMPO_ESPERA_TCP, 0};
 
@@ -233,6 +291,7 @@ static void atender_tcp(int sckt_tcp_conexion)
         char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
         size_t total = 0, enviados = 0;
         int longitud_cabeceras = 0, longitud_respuesta, cerrar_conexion;
+        const char *resultado_peticion;
 
         /* Acumular hasta CR-LF CR-LF, incluso si el delimitador llega dividido. */
         //El bucle termina al recibir el final de las cabeceras
@@ -277,8 +336,10 @@ static void atender_tcp(int sckt_tcp_conexion)
         printf("[TCP] Peticion recibida:\n%s", buffer_http);
 
         /* Reutilizar el buffer de la peticion para almacenar la respuesta. */
-        longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion, SOCK_STREAM);
+        longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
+                                                SOCK_STREAM, &resultado_peticion);
         if (longitud_respuesta == -1) {
+            registrar_peticion(cliente, "TCP", recurso, resultado_peticion);
             return;
         }
         /* Enviar las cabeceras y el HTML, completando los envios parciales. */
@@ -290,15 +351,18 @@ static void atender_tcp(int sckt_tcp_conexion)
                     continue;
                 }
                 perror("send TCP");
+                registrar_peticion(cliente, "TCP", recurso, "Error al enviar la respuesta TCP");
                 return;
             }
             if (n == 0) {
                 fprintf(stderr, "[TCP] send no pudo avanzar.\n");
+                registrar_peticion(cliente, "TCP", recurso, "Error: envio TCP sin progreso");
                 return;
             }
             enviados += (size_t)n;
         }
         printf("[TCP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
+        registrar_peticion(cliente, "TCP", recurso, resultado_peticion);
         if (cerrar_conexion) {
             return;
         }
@@ -313,6 +377,7 @@ static void atender_udp(int sckt_udp)
     char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
     ssize_t recibidos, enviados;
     int longitud_cabeceras, longitud_respuesta, cerrar_conexion;
+    const char *resultado_peticion;
 
     /* Recibir un datagrama y obtener la direccion y puerto del cliente.
      * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer. */
@@ -339,8 +404,10 @@ static void atender_udp(int sckt_udp)
     printf("[UDP] Peticion recibida:\n%s", buffer_http);
 
     /* Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor. */
-    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion, SOCK_DGRAM);
+    longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
+                                            SOCK_DGRAM, &resultado_peticion);
     if (longitud_respuesta == -1) {
+        registrar_peticion(&cliente, "UDP", recurso, resultado_peticion);
         return;
     }
     /* Enviar las cabeceras y el HTML juntos, en un unico datagrama. */
@@ -348,13 +415,16 @@ static void atender_udp(int sckt_udp)
                       (const struct sockaddr *)&cliente, longitud_cliente);
     if (enviados == -1) {
         perror("sendto UDP");
+        registrar_peticion(&cliente, "UDP", recurso, "Error al enviar la respuesta UDP");
         return;
     }
     if (enviados != longitud_respuesta) {
         fprintf(stderr, "[UDP] Envio incompleto del datagrama.\n");
+        registrar_peticion(&cliente, "UDP", recurso, "Error: envio incompleto del datagrama");
         return;
     }
     printf("[UDP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
+    registrar_peticion(&cliente, "UDP", recurso, resultado_peticion);
 }
 
 int main(void)
@@ -426,9 +496,12 @@ int main(void)
         if (FD_ISSET(sckt_tcp_escucha, &descriptores_lectura)) {
             int sckt_tcp_conexion;
             pid_t pid_hijo;
+            struct sockaddr_in cliente = {0};
+            socklen_t longitud_cliente;
 
             do {
-                sckt_tcp_conexion = accept(sckt_tcp_escucha, NULL, NULL);
+                longitud_cliente = sizeof(cliente);
+                sckt_tcp_conexion = accept(sckt_tcp_escucha, (struct sockaddr *)&cliente, &longitud_cliente);
             } while (sckt_tcp_conexion == -1 && errno == EINTR);
             if (sckt_tcp_conexion == -1) {
                 perror("accept TCP");
@@ -447,7 +520,7 @@ int main(void)
                     if (close(sckt_udp) == -1) {
                         perror("close UDP en hijo");
                     }
-                    atender_tcp(sckt_tcp_conexion);
+                    atender_tcp(sckt_tcp_conexion, &cliente);
                     if (close(sckt_tcp_conexion) == -1) {
                         perror("close conexion TCP");
                     }

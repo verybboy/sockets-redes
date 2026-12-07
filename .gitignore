@@ -18,6 +18,9 @@ cliente_udp
 # Logs generados
 *.log
 
+# Salidas de clientes nombradas con su puerto efimero
+/[0-9]*.txt
+
 # Copias locales de estudio de los ejemplos, comentadas linea a linea
 /ejemplos/comentados/servidor.c
 /ejemplos/comentados/clientcp.c

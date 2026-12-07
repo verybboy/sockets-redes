@@ -27,6 +27,30 @@ static void atender_alarma(int senal)
     alarma_expirada = 1;
 }
 
+/* Se usa tras bind en UDP y tras connect en TCP, cuando ya existe un puerto local. */
+static int preparar_salida(int sckt_cliente, struct sockaddr_in *direccion_local)
+{
+    socklen_t longitud_local = sizeof(*direccion_local);
+    char nombre_salida[16]; /* Hasta cinco cifras de puerto, .txt y el terminador. */
+
+    if (getsockname(sckt_cliente, (struct sockaddr *)direccion_local, &longitud_local) == -1) {
+        perror("getsockname");
+        return 0;
+    }
+    snprintf(nombre_salida, sizeof(nombre_salida), "%u.txt", (unsigned)ntohs(direccion_local->sin_port));
+    if (freopen(nombre_salida, "w", stdout) == NULL) {
+        perror(nombre_salida);
+        return 0;
+    }
+    /* Reutilizar todos los printf, fprintf, perror y fwrite existentes. */
+    if (dup2(fileno(stdout), STDERR_FILENO) == -1) {
+        perror("dup2 stderr");
+        return 0;
+    }
+    printf("Puerto efimero del cliente: %u\n", (unsigned)ntohs(direccion_local->sin_port));
+    return 1;
+}
+
 /* Igual que en el servidor: bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
 static int validar_cabeceras(const char *respuesta, size_t longitud)
 {
@@ -176,6 +200,8 @@ int main(int argc, char *argv[])
 {
     int sckt_cliente = -1;
     int resultado = EXIT_FAILURE;
+    FILE *fichero_ordenes = NULL;
+    int salida_abierta = 0;
     int tipo;
     struct sockaddr_in direccion_local = {0}, direccion = {0};
     struct addrinfo hints = {0}, *res;
@@ -186,8 +212,8 @@ int main(int argc, char *argv[])
     size_t total = 0;
     int errcode, longitud, longitud_cabeceras = 0, cerrar_peticion, cerrar_respuesta;
 
-    if (argc != 3) {
-        fprintf(stderr, "Uso: %s <nombre o IP del servidor> <TCP|UDP>\n", argv[0]);
+    if (argc != 4) {
+        fprintf(stderr, "Uso: %s <nombre o IP del servidor> <TCP|UDP> <fichero de ordenes>\n", argv[0]);
         return EXIT_FAILURE;
     }
     if (strcmp(argv[2], "TCP") == 0) {
@@ -203,6 +229,11 @@ int main(int argc, char *argv[])
     if (strlen(argv[1]) > MAX_LINEA - 8) {
         fprintf(stderr, "La linea Host supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
         return EXIT_FAILURE;
+    }
+    fichero_ordenes = fopen(argv[3], "r");
+    if (fichero_ordenes == NULL) {
+        perror(argv[3]);
+        goto cerrar;
     }
     /* Crear unicamente el socket del protocolo seleccionado. */
     sckt_cliente = socket(AF_INET, tipo, 0);
@@ -228,6 +259,10 @@ int main(int argc, char *argv[])
             perror("bind");
             goto cerrar;
         }
+        if (!preparar_salida(sckt_cliente, &direccion_local)) {
+            goto cerrar;
+        }
+        salida_abierta = 1;
     }
 
     /* Resolver el nombre o la IP como en los clientes basicos. */
@@ -248,6 +283,10 @@ int main(int argc, char *argv[])
             perror("connect");
             goto cerrar;
         }
+        if (!preparar_salida(sckt_cliente, &direccion_local)) {
+            goto cerrar;
+        }
+        salida_abierta = 1;
         printf("[TCP] Conectado a %s:%d\n", argv[1], PUERTO);
     }
 
@@ -255,10 +294,8 @@ int main(int argc, char *argv[])
         resultado = EXIT_FAILURE;
         total = 0;
         longitud_cabeceras = 0;
-        printf("Cliente> ");
-        fflush(stdout);
-        if (fgets(orden, sizeof(orden), stdin) == NULL) {
-            if (ferror(stdin)) {
+        if (fgets(orden, sizeof(orden), fichero_ordenes) == NULL) {
+            if (ferror(fichero_ordenes)) {
                 perror("fgets");
                 goto cerrar;
             }
@@ -266,10 +303,10 @@ int main(int argc, char *argv[])
             resultado = EXIT_SUCCESS;
             break;
         }
-        if (strchr(orden, '\n') == NULL && !feof(stdin)) {
+        if (strchr(orden, '\n') == NULL && !feof(fichero_ordenes)) {
             int caracter;
             /* Descartar el resto de una orden que no cabe, sin enviarla por partes. */
-            while ((caracter = getchar()) != '\n' && caracter != EOF) {
+            while ((caracter = fgetc(fichero_ordenes)) != '\n' && caracter != EOF) {
             }
             fprintf(stderr, "La orden no cabe en el buffer de entrada.\n");
             continue;
@@ -465,6 +502,20 @@ cerrar:
     if (sckt_cliente != -1 && close(sckt_cliente) == -1) {
         perror("close");
         resultado = EXIT_FAILURE;
+    }
+    if (fichero_ordenes != NULL && fclose(fichero_ordenes) == EOF) {
+        perror("fclose fichero de ordenes");
+        resultado = EXIT_FAILURE;
+    }
+    if (salida_abierta) {
+        /* fclose vacia los buffers antes de cerrar las dos salidas al mismo fichero. */
+        if (fclose(stdout) == EOF) {
+            perror("fclose salida");
+            resultado = EXIT_FAILURE;
+        }
+        if (fclose(stderr) == EOF) {
+            resultado = EXIT_FAILURE;
+        }
     }
     return resultado;
 }
