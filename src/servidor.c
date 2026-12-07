@@ -143,10 +143,10 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
     char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
     const char *estado = "200 OK";
     FILE *archivo;
-    size_t longitud_recurso = strlen(recurso), longitud_contenido;
+    size_t longitud_contenido;
     int longitud_ruta, longitud_cabeceras, error_lectura;
 
-    // CONTROL DEL METODO Y DEL RECURSO (El archivo .html)
+    // CONTROL DEL METODO Y DEL RECURSO (El archivo solicitado)
     if (strcmp(metodo, "GET") != 0) {
         /* Resolver el metodo antes de intentar abrir el recurso. */
         estado = "501 Not Implemented";
@@ -154,11 +154,11 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
         strcpy(contenido, "<html><body><h1>501 Not Implemented</h1></body></html>");
         longitud_contenido = strlen(contenido);
     } else {
-        /* Admitir solo /nombre.html, sin subdirectorios ni rutas fuera de www. */
-        if (longitud_recurso <= 6 || recurso[0] != '/' ||
+        /* Admitir /nombre sin subdirectorios ni los nombres especiales "." y "..". */
+        if (recurso[0] != '/' || recurso[1] == '\0' ||
             strchr(recurso + 1, '/') != NULL || strchr(recurso + 1, '\\') != NULL ||
-            strcmp(recurso + longitud_recurso - 5, ".html") != 0) {
-            fprintf(stderr, "Recurso no valido: use /nombre.html dentro de www.\n");
+            strcmp(recurso + 1, ".") == 0 || strcmp(recurso + 1, "..") == 0) {
+            fprintf(stderr, "Recurso no valido: use /nombre dentro de www.\n");
             return -1;
         }
         //Se especifica la ruta del archivo a abrir
@@ -194,7 +194,7 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
     /* Content-Length cuenta los bytes del cuerpo, tanto del archivo como del error. */
     longitud_cabeceras = snprintf(respuesta, TAM_BUFFER + 1,
                                  "HTTP/1.1 %s\r\n"
-                                 "Server: Servidor de Mario\r\n"
+                                 "Server: Servidor de la USAL\r\n"
                                  "Connection: %s\r\n"
                                  "Content-Length: %zu\r\n\r\n", estado,
                                  *cerrar_conexion ? "close" : "keep-alive", longitud_contenido);
