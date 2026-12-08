@@ -1,3 +1,9 @@
+/*
+** Fichero: servidor.c
+** Autor:
+** Mario Herrero García DNI 70910938Y
+*/
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,19 +24,19 @@
 #define PUERTO 10938
 #define TIEMPO_ESPERA_TCP 5
 #define TIEMPO_ESPERA_SELECT 1
-#define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
-#define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
+#define MAX_LINEA 516 // Incluye los dos bytes de CR-LF
+#define TAM_BUFFER 8192 // Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'
 
 static volatile sig_atomic_t finalizar_servidor = 0;
 
-/* El manejador solo solicita el cierre; los recursos se liberan fuera de el. */
+// El manejador solo solicita el cierre; los recursos se liberan fuera de el
 static void solicitar_finalizacion(int senal)
 {
     (void)senal;
     finalizar_servidor = 1;
 }
 
-/* Devuelve los bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
+// Devuelve los bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error
 static int validar_cabeceras(const char *peticion, size_t longitud)
 {
     size_t inicio_linea = 0, i; //Donde comienza la linea actual y la posicion del caracter actual
@@ -45,7 +51,7 @@ static int validar_cabeceras(const char *peticion, size_t longitud)
             }
             //Si se cumple quiere decir que no hemos recibido salto de línea y volveremos a pedirlo en el siguiente recv
             if (i + 1 == longitud) {
-                return 0; /* El LF puede llegar en el siguiente recv. */
+                return 0; // El LF puede llegar en el siguiente recv
             }
             //Si el siguiente caracter no es salto de linea, la delimitacion es incorrecta
             if (peticion[i + 1] != '\n') {
@@ -53,7 +59,7 @@ static int validar_cabeceras(const char *peticion, size_t longitud)
             }
             //Solo se cumple si el inicio de linea es un retorno de carro y no es la primera linea
             if (i == inicio_linea && inicio_linea > 0) {
-                return (int)(i + 2); /* Los bytes posteriores no pertenecen a estas cabeceras. */
+                return (int)(i + 2); // Los bytes posteriores no pertenecen a estas cabeceras
             }
             i++;
             inicio_linea = i + 1;
@@ -63,7 +69,7 @@ static int validar_cabeceras(const char *peticion, size_t longitud)
             if (peticion[i] == '\n') {
                 goto delimitacion_incorrecta;
             }
-            /* Reservar dos bytes para el CR-LF, aunque todavia no haya llegado. */
+            // Reservar dos bytes para el CR-LF, aunque todavia no haya llegado
             if (i - inicio_linea + 1 > MAX_LINEA - 2) {
                 goto linea_larga;
             }
@@ -80,7 +86,7 @@ delimitacion_incorrecta:
     return -1;
 }
 
-/* Interpretacion comun para TCP y UDP; la peticion original permanece intacta. */
+// Interpretacion comun para TCP y UDP
 static int interpretar_peticion(const char *peticion, size_t longitud, const char *protocolo,
                                char *metodo_solicitado, char *recurso_solicitado, int *cerrar_conexion)
 {
@@ -98,7 +104,7 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
     }
     //Sustituimos el \r por \0
     *fin_linea = '\0';
-    /* Separar los tres campos de la primera linea, sin validar todo el estandar HTTP. */
+    // Separar los tres campos de la primera linea, sin validar todo el estandar HTTP
     metodo = strtok(linea, " \t");
     recurso = strtok(NULL, " \t");
     version = strtok(NULL, " \t");
@@ -123,7 +129,7 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
             goto incorrecta;
         }
         *valor++ = '\0';
-        /* Quitar solo los espacios y tabuladores que rodean el valor. */
+        // Quitar solo los espacios y tabuladores que rodean el valor
         while (*valor == ' ' || *valor == '\t') {
             valor++;
         }
@@ -136,13 +142,13 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
         } else if (strcasecmp(linea, "Connection") == 0) {
             conexion = valor;
         }
-        /* Las demas cabeceras se permiten sin utilizarlas todavia. */
+        // Las demas cabeceras se permiten sin utilizarlas todavia
         linea = fin_linea + 2;
     }
-    /* Los campos caben en MAX_LINEA tras validar la longitud de la primera linea. */
+    // Los campos caben en MAX_LINEA tras validar la longitud de la primera linea
     strcpy(metodo_solicitado, metodo);
     strcpy(recurso_solicitado, recurso);
-    /* Sin Connection: close, el dialogo puede continuar por defecto. */
+    // Sin Connection: close, el dialogo puede continuar por defecto
     *cerrar_conexion = conexion != NULL && strcasecmp(conexion, "close") == 0;
     printf("Protocolo: %s\nMetodo: %s\nRecurso: %s\nVersion HTTP: %s\n"
            "Host: %s\nConnection: %s\n", protocolo, metodo, recurso, version,
@@ -154,7 +160,7 @@ incorrecta:
     return 0;
 }
 
-/* Compartir el registro entre TCP y UDP, abriendo el fichero solo para cada linea. */
+// Compartir el registro entre TCP y UDP, abriendo el fichero solo para cada linea
 static void registrar_peticion(const struct sockaddr_in *cliente, const char *protocolo,
                                const char *recurso, const char *resultado_peticion)
 {
@@ -189,7 +195,7 @@ static void registrar_peticion(const struct sockaddr_in *cliente, const char *pr
         perror("peticiones.log");
         return;
     }
-    /* O_APPEND y un unico write evitan mezclar las lineas de distintos procesos en Linux. */
+    // O_APPEND y un unico write evitan mezclar las lineas de distintos procesos en Linux
     do {
         escritos = write(descriptor_log, linea, (size_t)longitud);
     } while (escritos == -1 && errno == EINTR);
@@ -203,7 +209,7 @@ static void registrar_peticion(const struct sockaddr_in *cliente, const char *pr
     }
 }
 
-/* Construir las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP. */
+// Construye las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP
 static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta,
                               int *cerrar_conexion, int tipo, const char **resultado_peticion)
 {
@@ -216,13 +222,13 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
 
     // CONTROL DEL METODO Y DEL RECURSO (El archivo solicitado)
     if (strcmp(metodo, "GET") != 0) {
-        /* Resolver el metodo antes de intentar abrir el recurso. */
+        // Resolver el metodo antes de intentar abrir el recurso
         estado = "501 Not Implemented";
         *cerrar_conexion = 1;
         strcpy(contenido, "<html><body><h1>501 Not Implemented</h1></body></html>");
         longitud_contenido = strlen(contenido);
     } else {
-        /* Admitir /nombre sin subdirectorios ni los nombres especiales "." y "..". */
+        // Admitir /nombre sin subdirectorios ni los nombres especiales "." y ".."
         if (recurso[0] == '/' && recurso[1] != '\0' &&
             strchr(recurso + 1, '/') == NULL && strchr(recurso + 1, '\\') == NULL &&
             strcmp(recurso + 1, ".") != 0 && strcmp(recurso + 1, "..") != 0) {
@@ -241,7 +247,7 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
             }
         }
         if (archivo == NULL) {
-            /* El mismo 404 sirve para recursos no permitidos y archivos ausentes. */
+            // El mismo 404 sirve para recursos no permitidos y archivos ausentes
             estado = "404 Not Found";
             strcpy(contenido, "<html><body><h1>404 Not Found</h1></body></html>");
             longitud_contenido = strlen(contenido);
@@ -261,15 +267,15 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
         }
     }
 
-    /* El timeout de inactividad se aplica unicamente a las conexiones TCP. */
+    // El timeout de inactividad se aplica unicamente a las conexiones TCP
     if (tipo == SOCK_STREAM && !*cerrar_conexion) {
         snprintf(cabecera_keep_alive, sizeof(cabecera_keep_alive),
                  "Keep-Alive: timeout=%d\r\n", TIEMPO_ESPERA_TCP);
     }
-    /* Content-Length cuenta los bytes del cuerpo, tanto del archivo como del error. */
+    // Content-Length cuenta los bytes del cuerpo, tanto del archivo como del error
     longitud_cabeceras = snprintf(respuesta, TAM_BUFFER + 1,
                                  "HTTP/1.1 %s\r\n"
-                                 "Server: Servidor de la USAL\r\n"
+                                 "Server: Servidor de Mario\r\n"
                                  "Connection: %s\r\n"
                                  "%s"
                                  "Content-Length: %zu\r\n\r\n", estado,
@@ -291,7 +297,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
 {
     struct timeval tiempo_espera = {TIEMPO_ESPERA_TCP, 0};
 
-    /* Cada recv puede esperar hasta cinco segundos sin recibir nuevos datos. */
+    // Cada recv puede esperar hasta cinco segundos sin recibir nuevos datos
     if (setsockopt(sckt_tcp_conexion, SOL_SOCKET, SO_RCVTIMEO,
                    &tiempo_espera, sizeof(tiempo_espera)) == -1) {
         perror("setsockopt SO_RCVTIMEO");
@@ -303,7 +309,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
         int longitud_cabeceras = 0, longitud_respuesta, cerrar_conexion;
         const char *resultado_peticion;
 
-        /* Acumular hasta CR-LF CR-LF, incluso si el delimitador llega dividido. */
+        // Acumular hasta CR-LF CR-LF, incluso si el delimitador llega dividido
         //El bucle termina al recibir el final de las cabeceras
         while (longitud_cabeceras == 0) {
             ssize_t n;
@@ -337,7 +343,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
         if (longitud_cabeceras == -1) {
             return;
         }
-        /* El dialogo es secuencial: interpretar una peticion cada vez. */
+        // El dialogo es secuencial: interpretar una peticion cada vez
         total = (size_t)longitud_cabeceras;
         buffer_http[total] = '\0';
         if (!interpretar_peticion(buffer_http, total, "TCP", metodo, recurso, &cerrar_conexion)) {
@@ -345,14 +351,14 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
         }
         printf("[TCP] Peticion recibida:\n%s", buffer_http);
 
-        /* Reutilizar el buffer de la peticion para almacenar la respuesta. */
+        // Reutilizar el buffer de la peticion para almacenar la respuesta
         longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
                                                 SOCK_STREAM, &resultado_peticion);
         if (longitud_respuesta == -1) {
             registrar_peticion(cliente, "TCP", recurso, resultado_peticion);
             return;
         }
-        /* Enviar las cabeceras y el HTML, completando los envios parciales. */
+        // Enviar las cabeceras y el HTML, completando los envios parciales
         while (enviados < (size_t)longitud_respuesta) {
             ssize_t n = send(sckt_tcp_conexion, buffer_http + enviados,
                              (size_t)longitud_respuesta - enviados, MSG_NOSIGNAL);
@@ -389,8 +395,8 @@ static void atender_udp(int sckt_udp)
     int longitud_cabeceras, longitud_respuesta, cerrar_conexion;
     const char *resultado_peticion;
 
-    /* Recibir un datagrama y obtener la direccion y puerto del cliente.
-     * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer. */
+    // Recibir un datagrama y obtener la direccion y puerto del cliente.
+     * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer
     recibidos = recvfrom(sckt_udp, buffer_http, sizeof(buffer_http) - 1, MSG_TRUNC,
                          (struct sockaddr *)&cliente, &longitud_cliente);
     if (recibidos == -1) {
@@ -413,14 +419,14 @@ static void atender_udp(int sckt_udp)
     }
     printf("[UDP] Peticion recibida:\n%s", buffer_http);
 
-    /* Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor. */
+    // Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor
     longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
                                             SOCK_DGRAM, &resultado_peticion);
     if (longitud_respuesta == -1) {
         registrar_peticion(&cliente, "UDP", recurso, resultado_peticion);
         return;
     }
-    /* Enviar las cabeceras y el HTML juntos, en un unico datagrama. */
+    // Enviar las cabeceras y el HTML juntos, en un unico datagrama
     enviados = sendto(sckt_udp, buffer_http, (size_t)longitud_respuesta, 0,
                       (const struct sockaddr *)&cliente, longitud_cliente);
     if (enviados == -1) {
@@ -450,7 +456,7 @@ int main(void)
     int reutilizar_direccion = 1;
     pid_t pid_demonio;
 
-    /* Como en el ejemplo, evitar zombies sin esperar a cada hijo. */
+    // Como en el ejemplo, evitar zombies sin esperar a cada hijo
     accion_hijos.sa_handler = SIG_IGN;
     sigemptyset(&accion_hijos.sa_mask);
     if (sigaction(SIGCHLD, &accion_hijos, NULL) == -1) {
@@ -459,13 +465,13 @@ int main(void)
     }
     accion_finalizacion.sa_handler = solicitar_finalizacion;
     sigemptyset(&accion_finalizacion.sa_mask);
-    accion_finalizacion.sa_flags = 0; /* Permitir que SIGTERM interrumpa select. */
+    accion_finalizacion.sa_flags = 0; // Permitir que SIGTERM interrumpa select
     if (sigaction(SIGTERM, &accion_finalizacion, NULL) == -1) {
         perror("sigaction SIGTERM");
         goto cerrar;
     }
 
-    /* Crear los sockets TCP y UDP. */
+    // Crear los sockets TCP y UDP
     sckt_tcp_escucha = socket(AF_INET, SOCK_STREAM, 0);
     if (sckt_tcp_escucha == -1) {
         perror("socket TCP");
@@ -476,14 +482,14 @@ int main(void)
         perror("socket UDP");
         goto cerrar;
     }
-    /* Permitir reiniciar TCP aunque queden conexiones anteriores en TIME_WAIT. */
+    // Permitir reiniciar TCP aunque queden conexiones anteriores en TIME_WAIT
     if (setsockopt(sckt_tcp_escucha, SOL_SOCKET, SO_REUSEADDR,
                    &reutilizar_direccion, sizeof(reutilizar_direccion)) == -1) {
         perror("setsockopt SO_REUSEADDR");
         goto cerrar;
     }
 
-    /* Ambos protocolos utilizan la misma direccion y numero de puerto. */
+    // Ambos protocolos utilizan la misma direccion y numero de puerto
     direccion.sin_family = AF_INET;
     direccion.sin_addr.s_addr = INADDR_ANY;
     direccion.sin_port = htons(PUERTO);
@@ -500,7 +506,7 @@ int main(void)
         goto cerrar;
     }
 
-    /* Comprobar estas aperturas mientras los errores aun se ven en la terminal. */
+    // Comprobar estas aperturas mientras los errores aun se ven en la terminal
     descriptor_log = open("peticiones.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (descriptor_log == -1) {
         perror("peticiones.log");
@@ -521,7 +527,7 @@ int main(void)
     }
     printf("Servidor TCP y UDP en 0.0.0.0:%d\n", PUERTO);
     fflush(NULL);
-    /* Los sockets ya estan preparados cuando el proceso inicial devuelve el control. */
+    // Los sockets ya estan preparados cuando el proceso inicial devuelve el control
     pid_demonio = fork();
     if (pid_demonio == -1) {
         perror("fork demonio");
@@ -532,7 +538,7 @@ int main(void)
         resultado = EXIT_SUCCESS;
         goto cerrar;
     }
-    /* Crear una sesion y un grupo propios, conservando el directorio de trabajo. */
+    // Crear una sesion y un grupo propios, conservando el directorio de trabajo
     if (setsid() == -1) {
         perror("setsid");
         goto cerrar;
@@ -559,10 +565,10 @@ int main(void)
     }
 
     while (!finalizar_servidor) {
-        /* Una espera acotada evita bloquear el cierre si SIGTERM llega justo antes de select. */
+        // Una espera acotada evita bloquear el cierre si SIGTERM llega justo antes de select
         struct timeval espera_select = {TIEMPO_ESPERA_SELECT, 0};
 
-        /* select modifica el conjunto: reconstruirlo antes de cada espera. */
+        // select modifica el conjunto: reconstruirlo antes de cada espera
         FD_ZERO(&descriptores_lectura); //Vacia el conjunto de descriptores
         FD_SET(sckt_tcp_escucha, &descriptores_lectura); //Añade el socket TCP al conjunto
         FD_SET(sckt_udp, &descriptores_lectura); //Añade el socket UDP al conjunto
@@ -594,20 +600,20 @@ int main(void)
             } else {
                 if (!finalizar_servidor) {
                     printf("[TCP] Cliente conectado.\n");
-                    /* Vaciar la salida antes de heredar sus buffers mediante fork. */
+                    // Vaciar la salida antes de heredar sus buffers mediante fork
                     fflush(NULL);
                     pid_hijo = fork();
                     if (pid_hijo == -1) {
                         perror("fork TCP");
                     } else if (pid_hijo == 0) {
-                        /* El hijo solo necesita el socket de esta conexion TCP. */
+                        // El hijo solo necesita el socket de esta conexion TCP
                         if (close(sckt_tcp_escucha) == -1) {
                             perror("close escucha TCP en hijo");
                         }
                         if (close(sckt_udp) == -1) {
                             perror("close UDP en hijo");
                         }
-                        /* El hijo termina con SIGTERM; no ejecuta el bucle principal del demonio. */
+                        // El hijo termina con SIGTERM; no ejecuta el bucle principal del demonio
                         accion_finalizacion.sa_handler = SIG_DFL;
                         if (sigaction(SIGTERM, &accion_finalizacion, NULL) == -1) {
                             perror("sigaction SIGTERM en hijo");
@@ -620,18 +626,18 @@ int main(void)
                         printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid());
                         exit(EXIT_SUCCESS);
                     } else {
-                        /* El padre vuelve a select mientras el hijo atiende el dialogo. */
+                        // El padre vuelve a select mientras el hijo atiende el dialogo
                         printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo);
                     }
                 }
-                /* Cerrar solo la conexion; el socket de escucha sigue abierto. */
+                // Cerrar solo la conexion; el socket de escucha sigue abierto
                 if (close(sckt_tcp_conexion) == -1) {
                     perror("close conexion TCP");
                 }
             }
         }
 
-        /* Comprobacion independiente: ambos sockets pueden tener actividad. */
+        // Comprobacion independiente: ambos sockets pueden tener actividad
         if (!finalizar_servidor && FD_ISSET(sckt_udp, &descriptores_lectura)) {
             atender_udp(sckt_udp);
         }
@@ -651,7 +657,7 @@ cerrar:
         perror("close /dev/null");
         resultado = EXIT_FAILURE;
     }
-    /* setsid aislo este grupo: SIGTERM solo alcanza al demonio y a sus hijos TCP. */
+    // setsid aislo este grupo: SIGTERM solo alcanza al demonio y a sus hijos TCP
     if (es_demonio && kill(0, SIGTERM) == -1) {
         perror("kill grupo del servidor");
         resultado = EXIT_FAILURE;

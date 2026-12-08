@@ -19,7 +19,7 @@ cliente_udp
 *.log
 
 # Salidas de clientes nombradas con su puerto efimero
-/[0-9]*.txt
+/ficheros_txt/[0-9]*.txt
 
 # Copias locales de estudio de los ejemplos, comentadas linea a linea
 /ejemplos/comentados/servidor.c
