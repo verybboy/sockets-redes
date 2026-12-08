@@ -334,7 +334,7 @@ int main(int argc, char *argv[])
                     fprintf(stderr, "[TCP] Datos inesperados al esperar el cierre del servidor.\n");
                     goto cerrar;
                 }
-                printf("[TCP] El servidor ha cerrado la conexion; el cierre es compatible con el timeout de inactividad.\n");
+                printf("[TCP] El servidor ha cerrado la conexion. Cierre por timeout de inactividad.\n");
             }
             putchar('\n');
             resultado = EXIT_SUCCESS;
