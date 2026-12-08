@@ -317,8 +317,6 @@ int main(int argc, char *argv[])
                     perror("setsockopt SO_RCVTIMEO al esperar cierre TCP");
                     goto cerrar;
                 }
-                printf("[TCP] Fin del fichero de ordenes.\n"
-                       "[TCP] Esperando el cierre de la conexion por parte del servidor.\n");
                 fflush(stdout);
                 do {
                     recibidos = recv(sckt_cliente, respuesta, sizeof(respuesta), 0);
@@ -336,7 +334,7 @@ int main(int argc, char *argv[])
                     fprintf(stderr, "[TCP] Datos inesperados al esperar el cierre del servidor.\n");
                     goto cerrar;
                 }
-                printf("[TCP] El servidor ha cerrado la conexion.\n");
+                printf("[TCP] El servidor ha cerrado la conexion; el cierre es compatible con el timeout de inactividad.\n");
             }
             putchar('\n');
             resultado = EXIT_SUCCESS;
