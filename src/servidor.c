@@ -23,7 +23,7 @@
 
 #define PUERTO 10938
 #define TIEMPO_ESPERA_TCP 5
-#define TIEMPO_ESPERA_SELECT 1
+#define TIEMPO_ESPERA_SELECT 1 //Evita que el servidor quede bloqueado si recibe SIGTERM
 #define MAX_LINEA 516 // Incluye los dos bytes de CR-LF
 #define TAM_BUFFER 8192 // Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'
 
@@ -150,9 +150,9 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
     strcpy(recurso_solicitado, recurso);
     // Sin Connection: close, el dialogo puede continuar por defecto
     *cerrar_conexion = conexion != NULL && strcasecmp(conexion, "close") == 0;
-    printf("Protocolo: %s\nMetodo: %s\nRecurso: %s\nVersion HTTP: %s\n"
-           "Host: %s\nConnection: %s\n", protocolo, metodo, recurso, version,
-           host != NULL ? host : "(no indicado)", conexion != NULL ? conexion : "(no indicada)");
+    /* printf("Protocolo: %s\nMetodo: %s\nRecurso: %s\nVersion HTTP: %s\n"
+           "Host: %s\nConnection: %s\n", protocolo, metodo, recurso, version, 
+           host != NULL ? host : "(no indicado)", conexion != NULL ? conexion : "(no indicada)"); //PRINTF INUTIL DEPUES DE DEMONIZAR*/
     return 1;
 
 incorrecta:
@@ -289,7 +289,7 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
     memcpy(respuesta + longitud_cabeceras, contenido, longitud_contenido);
     respuesta[longitud_cabeceras + longitud_contenido] = '\0';
     *resultado_peticion = estado;
-    printf("Respuesta HTTP generada: %s\n", estado);
+    /* printf("Respuesta HTTP generada: %s\n", estado); */
     return longitud_cabeceras + (int)longitud_contenido;
 }
 
@@ -324,7 +324,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
                     continue;
                 }
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    printf("[TCP] Timeout de %d segundos. Finalizando conexion.\n", TIEMPO_ESPERA_TCP);
+                    /* printf("[TCP] Timeout de %d segundos. Finalizando conexion.\n", TIEMPO_ESPERA_TCP);  //PRINTF INUTIL DEPUES DE DEMONIZAR */
                     return;
                 }
                 perror("recv TCP");
@@ -349,7 +349,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
         if (!interpretar_peticion(buffer_http, total, "TCP", metodo, recurso, &cerrar_conexion)) {
             return;
         }
-        printf("[TCP] Peticion recibida:\n%s", buffer_http);
+        /* printf("[TCP] Peticion recibida:\n%s", buffer_http); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
 
         // Reutilizar el buffer de la peticion para almacenar la respuesta
         longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
@@ -377,12 +377,12 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
             }
             enviados += (size_t)n;
         }
-        printf("[TCP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
+        /* printf("[TCP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
         registrar_peticion(cliente, "TCP", recurso, resultado_peticion);
         if (cerrar_conexion) {
             return;
         }
-        printf("[TCP] Conexion abierta; esperando otra peticion.\n");
+        /* printf("[TCP] Conexion abierta; esperando otra peticion.\n"); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
     }
 }
 
@@ -417,7 +417,7 @@ static void atender_udp(int sckt_udp)
         !interpretar_peticion(buffer_http, (size_t)longitud_cabeceras, "UDP", metodo, recurso, &cerrar_conexion)) {
         return;
     }
-    printf("[UDP] Peticion recibida:\n%s", buffer_http);
+    /* printf("[UDP] Peticion recibida:\n%s", buffer_http); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
 
     // Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor
     longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
@@ -439,7 +439,7 @@ static void atender_udp(int sckt_udp)
         registrar_peticion(&cliente, "UDP", recurso, "Error: envio incompleto del datagrama");
         return;
     }
-    printf("[UDP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta);
+    /* printf("[UDP] Respuesta HTTP enviada (%d bytes).\n", longitud_respuesta); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
     registrar_peticion(&cliente, "UDP", recurso, resultado_peticion);
 }
 
@@ -599,7 +599,7 @@ int main(void)
                 }
             } else {
                 if (!finalizar_servidor) {
-                    printf("[TCP] Cliente conectado.\n");
+                    /* printf("[TCP] Cliente conectado.\n"); //PRINTF INUTIL DESPUES DE DEMONIZAR */
                     // Vaciar la salida antes de heredar sus buffers mediante fork
                     fflush(NULL);
                     pid_hijo = fork();
@@ -623,12 +623,12 @@ int main(void)
                         if (close(sckt_tcp_conexion) == -1) {
                             perror("close conexion TCP");
                         }
-                        printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid());
+                        /* printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid()); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
                         exit(EXIT_SUCCESS);
-                    } else {
+                    } /*else {
                         // El padre vuelve a select mientras el hijo atiende el dialogo
-                        printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo);
-                    }
+                        printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo); //PRINTF INUTIL DESPUES DE DAEMONIZAR
+                    }*/
                 }
                 // Cerrar solo la conexion; el socket de escucha sigue abierto
                 if (close(sckt_tcp_conexion) == -1) {
