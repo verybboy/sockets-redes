@@ -396,7 +396,7 @@ static void atender_udp(int sckt_udp)
     const char *resultado_peticion;
 
     // Recibir un datagrama y obtener la direccion y puerto del cliente.
-     * MSG_TRUNC permite detectar si el datagrama no cabe en el buffer
+    // MSG_TRUNC permite detectar si el datagrama no cabe en el buffer
     recibidos = recvfrom(sckt_udp, buffer_http, sizeof(buffer_http) - 1, MSG_TRUNC,
                          (struct sockaddr *)&cliente, &longitud_cliente);
     if (recibidos == -1) {
