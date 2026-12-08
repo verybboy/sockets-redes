@@ -17,8 +17,18 @@
 
 #define PUERTO 10938
 #define TIEMPO_ESPERA_TCP 5
+#define TIEMPO_ESPERA_SELECT 1
 #define MAX_LINEA 516 /* Incluye los dos bytes de CR-LF. */
 #define TAM_BUFFER 8192 /* Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'. */
+
+static volatile sig_atomic_t finalizar_servidor = 0;
+
+/* El manejador solo solicita el cierre; los recursos se liberan fuera de el. */
+static void solicitar_finalizacion(int senal)
+{
+    (void)senal;
+    finalizar_servidor = 1;
+}
 
 /* Devuelve los bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error. */
 static int validar_cabeceras(const char *peticion, size_t longitud)
@@ -432,14 +442,26 @@ int main(void)
     int sckt_tcp_escucha = -1, sckt_udp = -1;
     struct sockaddr_in direccion = {0};
     struct sigaction accion_hijos = {0};
+    struct sigaction accion_finalizacion = {0};
     fd_set descriptores_lectura;
     int sckt_mayor;
+    int descriptor_nulo = -1, descriptor_log;
+    int es_demonio = 0, resultado = EXIT_FAILURE;
+    int reutilizar_direccion = 1;
+    pid_t pid_demonio;
 
     /* Como en el ejemplo, evitar zombies sin esperar a cada hijo. */
     accion_hijos.sa_handler = SIG_IGN;
     sigemptyset(&accion_hijos.sa_mask);
     if (sigaction(SIGCHLD, &accion_hijos, NULL) == -1) {
         perror("sigaction SIGCHLD");
+        goto cerrar;
+    }
+    accion_finalizacion.sa_handler = solicitar_finalizacion;
+    sigemptyset(&accion_finalizacion.sa_mask);
+    accion_finalizacion.sa_flags = 0; /* Permitir que SIGTERM interrumpa select. */
+    if (sigaction(SIGTERM, &accion_finalizacion, NULL) == -1) {
+        perror("sigaction SIGTERM");
         goto cerrar;
     }
 
@@ -452,6 +474,12 @@ int main(void)
     sckt_udp = socket(AF_INET, SOCK_DGRAM, 0);
     if (sckt_udp == -1) {
         perror("socket UDP");
+        goto cerrar;
+    }
+    /* Permitir reiniciar TCP aunque queden conexiones anteriores en TIME_WAIT. */
+    if (setsockopt(sckt_tcp_escucha, SOL_SOCKET, SO_REUSEADDR,
+                   &reutilizar_direccion, sizeof(reutilizar_direccion)) == -1) {
+        perror("setsockopt SO_REUSEADDR");
         goto cerrar;
     }
 
@@ -471,7 +499,57 @@ int main(void)
         perror("listen TCP");
         goto cerrar;
     }
+
+    /* Comprobar estas aperturas mientras los errores aun se ven en la terminal. */
+    descriptor_log = open("peticiones.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (descriptor_log == -1) {
+        perror("peticiones.log");
+        goto cerrar;
+    }
+    if (close(descriptor_log) == -1) {
+        perror("close peticiones.log");
+        goto cerrar;
+    }
+    descriptor_nulo = open("/dev/null", O_RDWR);
+    if (descriptor_nulo == -1) {
+        perror("/dev/null");
+        goto cerrar;
+    }
+    if (finalizar_servidor) {
+        resultado = EXIT_SUCCESS;
+        goto cerrar;
+    }
     printf("Servidor TCP y UDP en 0.0.0.0:%d\n", PUERTO);
+    fflush(NULL);
+    /* Los sockets ya estan preparados cuando el proceso inicial devuelve el control. */
+    pid_demonio = fork();
+    if (pid_demonio == -1) {
+        perror("fork demonio");
+        goto cerrar;
+    }
+    if (pid_demonio > 0) {
+        printf("Servidor demonio iniciado. PID: %ld\n", (long)pid_demonio);
+        resultado = EXIT_SUCCESS;
+        goto cerrar;
+    }
+    /* Crear una sesion y un grupo propios, conservando el directorio de trabajo. */
+    if (setsid() == -1) {
+        perror("setsid");
+        goto cerrar;
+    }
+    es_demonio = 1;
+    if (dup2(descriptor_nulo, STDIN_FILENO) == -1 ||
+        dup2(descriptor_nulo, STDOUT_FILENO) == -1 ||
+        dup2(descriptor_nulo, STDERR_FILENO) == -1) {
+        perror("dup2 /dev/null");
+        goto cerrar;
+    }
+    if (close(descriptor_nulo) == -1) {
+        descriptor_nulo = -1;
+        perror("close /dev/null");
+        goto cerrar;
+    }
+    descriptor_nulo = -1;
 
     //Obtenemos el descriptor de socket mayor para select
     if (sckt_tcp_escucha > sckt_udp) {
@@ -480,17 +558,23 @@ int main(void)
         sckt_mayor = sckt_udp;
     }
 
-    while (1) {
+    while (!finalizar_servidor) {
+        /* Una espera acotada evita bloquear el cierre si SIGTERM llega justo antes de select. */
+        struct timeval espera_select = {TIEMPO_ESPERA_SELECT, 0};
+
         /* select modifica el conjunto: reconstruirlo antes de cada espera. */
         FD_ZERO(&descriptores_lectura); //Vacia el conjunto de descriptores
         FD_SET(sckt_tcp_escucha, &descriptores_lectura); //Añade el socket TCP al conjunto
         FD_SET(sckt_udp, &descriptores_lectura); //Añade el socket UDP al conjunto
-        if (select(sckt_mayor + 1, &descriptores_lectura, NULL, NULL, NULL) == -1) { //Se queda esperando hasta que haya actividad en alguno de los sockets
+        if (select(sckt_mayor + 1, &descriptores_lectura, NULL, NULL, &espera_select) == -1) { //Espera actividad o la expiracion de la espera
             if (errno == EINTR) {
                 continue;
             }
             perror("select");
             goto cerrar;
+        }
+        if (finalizar_servidor) {
+            break;
         }
 
         if (FD_ISSET(sckt_tcp_escucha, &descriptores_lectura)) {
@@ -502,33 +586,43 @@ int main(void)
             do {
                 longitud_cliente = sizeof(cliente);
                 sckt_tcp_conexion = accept(sckt_tcp_escucha, (struct sockaddr *)&cliente, &longitud_cliente);
-            } while (sckt_tcp_conexion == -1 && errno == EINTR);
+            } while (sckt_tcp_conexion == -1 && errno == EINTR && !finalizar_servidor);
             if (sckt_tcp_conexion == -1) {
-                perror("accept TCP");
+                if (!finalizar_servidor) {
+                    perror("accept TCP");
+                }
             } else {
-                printf("[TCP] Cliente conectado.\n");
-                /* Vaciar la salida antes de heredar sus buffers mediante fork. */
-                fflush(NULL);
-                pid_hijo = fork();
-                if (pid_hijo == -1) {
-                    perror("fork TCP");
-                } else if (pid_hijo == 0) {
-                    /* El hijo solo necesita el socket de esta conexion TCP. */
-                    if (close(sckt_tcp_escucha) == -1) {
-                        perror("close escucha TCP en hijo");
+                if (!finalizar_servidor) {
+                    printf("[TCP] Cliente conectado.\n");
+                    /* Vaciar la salida antes de heredar sus buffers mediante fork. */
+                    fflush(NULL);
+                    pid_hijo = fork();
+                    if (pid_hijo == -1) {
+                        perror("fork TCP");
+                    } else if (pid_hijo == 0) {
+                        /* El hijo solo necesita el socket de esta conexion TCP. */
+                        if (close(sckt_tcp_escucha) == -1) {
+                            perror("close escucha TCP en hijo");
+                        }
+                        if (close(sckt_udp) == -1) {
+                            perror("close UDP en hijo");
+                        }
+                        /* El hijo termina con SIGTERM; no ejecuta el bucle principal del demonio. */
+                        accion_finalizacion.sa_handler = SIG_DFL;
+                        if (sigaction(SIGTERM, &accion_finalizacion, NULL) == -1) {
+                            perror("sigaction SIGTERM en hijo");
+                        } else if (!finalizar_servidor) {
+                            atender_tcp(sckt_tcp_conexion, &cliente);
+                        }
+                        if (close(sckt_tcp_conexion) == -1) {
+                            perror("close conexion TCP");
+                        }
+                        printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid());
+                        exit(EXIT_SUCCESS);
+                    } else {
+                        /* El padre vuelve a select mientras el hijo atiende el dialogo. */
+                        printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo);
                     }
-                    if (close(sckt_udp) == -1) {
-                        perror("close UDP en hijo");
-                    }
-                    atender_tcp(sckt_tcp_conexion, &cliente);
-                    if (close(sckt_tcp_conexion) == -1) {
-                        perror("close conexion TCP");
-                    }
-                    printf("[TCP] Conexion finalizada. PID: %ld\n", (long)getpid());
-                    exit(EXIT_SUCCESS);
-                } else {
-                    /* El padre vuelve a select mientras el hijo atiende el dialogo. */
-                    printf("[TCP] Proceso hijo creado. PID: %ld\n", (long)pid_hijo);
                 }
                 /* Cerrar solo la conexion; el socket de escucha sigue abierto. */
                 if (close(sckt_tcp_conexion) == -1) {
@@ -538,17 +632,29 @@ int main(void)
         }
 
         /* Comprobacion independiente: ambos sockets pueden tener actividad. */
-        if (FD_ISSET(sckt_udp, &descriptores_lectura)) {
+        if (!finalizar_servidor && FD_ISSET(sckt_udp, &descriptores_lectura)) {
             atender_udp(sckt_udp);
         }
     }
+    resultado = EXIT_SUCCESS;
 
 cerrar:
     if (sckt_udp != -1 && close(sckt_udp) == -1) {
         perror("close UDP");
+        resultado = EXIT_FAILURE;
     }
     if (sckt_tcp_escucha != -1 && close(sckt_tcp_escucha) == -1) {
         perror("close escucha TCP");
+        resultado = EXIT_FAILURE;
     }
-    return EXIT_FAILURE;
+    if (descriptor_nulo != -1 && close(descriptor_nulo) == -1) {
+        perror("close /dev/null");
+        resultado = EXIT_FAILURE;
+    }
+    /* setsid aislo este grupo: SIGTERM solo alcanza al demonio y a sus hijos TCP. */
+    if (es_demonio && kill(0, SIGTERM) == -1) {
+        perror("kill grupo del servidor");
+        resultado = EXIT_FAILURE;
+    }
+    return resultado;
 }

@@ -1,12 +1,14 @@
 CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic
 
 .PHONY: all clean
 
-all: servidor
+all: servidor cliente
 
 servidor: src/servidor.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+	$(CC) src/servidor.c -o servidor
+
+cliente: src/cliente.c
+	$(CC) src/cliente.c -o cliente
 
 clean:
-	rm -f servidor
+	rm -f servidor cliente

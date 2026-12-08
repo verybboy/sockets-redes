@@ -1,4 +1,4 @@
-GET /index.html k
-GET /docencia.html k
-GET /ejemplo.html k
 GET /index.html
+GET /docencia.html k
+GET /ejemplo1.html
+DAME /index.htm

@@ -315,8 +315,8 @@ int main(int argc, char *argv[])
         recurso = strtok(NULL, " \t\r\n");
         indicador = strtok(NULL, " \t\r\n");
         if (metodo == NULL || recurso == NULL ||
-            (indicador != NULL && strcmp(indicador, "k") != 0)) {
-            fprintf(stderr, "Uso: METODO /recurso [k]\n");
+            (indicador != NULL && strcmp(indicador, "k") != 0 && strcmp(indicador, "c") != 0)) {
+            fprintf(stderr, "Uso: METODO /recurso [k|c]\n");
             continue;
         }
         /* Dos espacios, HTTP/1.1 y CR-LF ocupan otros 12 bytes. */
@@ -324,12 +324,14 @@ int main(int argc, char *argv[])
             fprintf(stderr, "La primera linea HTTP supera los %d bytes.\n", MAX_LINEA);
             continue;
         }
-        cerrar_peticion = indicador == NULL;
+        cerrar_peticion = indicador != NULL && strcmp(indicador, "c") == 0;
+        /* Sin indicador se omite Connection y se mantiene el dialogo por defecto. */
         longitud = snprintf(peticion, sizeof(peticion),
                             "%s %s HTTP/1.1\r\n"
                             "Host: %s\r\n"
-                            "Connection: %s\r\n\r\n", metodo, recurso, argv[1],
-                            cerrar_peticion ? "close" : "keep-alive");
+                            "%s\r\n", metodo, recurso, argv[1],
+                            indicador == NULL ? "" :
+                            (cerrar_peticion ? "Connection: close\r\n" : "Connection: keep-alive\r\n"));
         if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
             fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
             goto cerrar;
