@@ -16,9 +16,11 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define PUERTO 10938
+#define TIEMPO_ESPERA_CIERRE_TCP 10 // Limite de seguridad, superior al timeout del servidor
 #define TIEMPO_ESPERA_UDP 6
 #define MAX_INTENTOS_UDP 5
 #define MAX_LINEA 516 // Incluye los dos bytes de CR-LF
@@ -304,6 +306,37 @@ int main(int argc, char *argv[])
             if (ferror(fichero_ordenes)) {
                 perror("fgets");
                 goto cerrar;
+            }
+            if (tipo == SOCK_STREAM) {
+                struct timeval tiempo_espera = {TIEMPO_ESPERA_CIERRE_TCP, 0};
+                ssize_t recibidos;
+
+                // Todas las respuestas estan completas; ahora solo esperamos el cierre real.
+                if (setsockopt(sckt_cliente, SOL_SOCKET, SO_RCVTIMEO,
+                               &tiempo_espera, sizeof(tiempo_espera)) == -1) {
+                    perror("setsockopt SO_RCVTIMEO al esperar cierre TCP");
+                    goto cerrar;
+                }
+                printf("[TCP] Fin del fichero de ordenes.\n"
+                       "[TCP] Esperando el cierre de la conexion por parte del servidor.\n");
+                fflush(stdout);
+                do {
+                    recibidos = recv(sckt_cliente, respuesta, sizeof(respuesta), 0);
+                } while (recibidos == -1 && errno == EINTR);
+                if (recibidos == -1) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        fprintf(stderr, "[TCP] Error: se agoto la espera de seguridad de %d segundos sin recibir el cierre del servidor.\n",
+                                TIEMPO_ESPERA_CIERRE_TCP);
+                    } else {
+                        perror("recv al esperar cierre TCP");
+                    }
+                    goto cerrar;
+                }
+                if (recibidos > 0) {
+                    fprintf(stderr, "[TCP] Datos inesperados al esperar el cierre del servidor.\n");
+                    goto cerrar;
+                }
+                printf("[TCP] El servidor ha cerrado la conexion.\n");
             }
             putchar('\n');
             resultado = EXIT_SUCCESS;
