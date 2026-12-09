@@ -23,8 +23,7 @@
 #define TIEMPO_ESPERA_CIERRE_TCP 10 // Limite de seguridad, superior al timeout del servidor
 #define TIEMPO_ESPERA_UDP 6
 #define MAX_INTENTOS_UDP 5
-#define MAX_LINEA 516 // Incluye los dos bytes de CR-LF
-#define TAM_BUFFER 8192 // Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'
+#define TAM_BUFFER 65507 // Limite del mensaje completo; el terminador '\0' se reserva aparte
 
 static volatile sig_atomic_t alarma_expirada = 0;
 
@@ -40,23 +39,63 @@ static int preparar_salida(int sckt_cliente, struct sockaddr_in *direccion_local
 {
     socklen_t longitud_local = sizeof(*direccion_local);
     char nombre_salida[16]; // Hasta cinco cifras de puerto, .txt y el terminador
+    FILE *fichero_salida;
 
     if (getsockname(sckt_cliente, (struct sockaddr *)direccion_local, &longitud_local) == -1) {
         perror("getsockname");
         return 0;
     }
     snprintf(nombre_salida, sizeof(nombre_salida), "%u.txt", (unsigned)ntohs(direccion_local->sin_port));
-    if (freopen(nombre_salida, "w", stdout) == NULL) {
+    // Vaciar las dos salidas antes de asociarlas al fichero de la nueva conexion.
+    if (fflush(stdout) == EOF || fflush(stderr) == EOF) {
+        perror("fflush salida");
+        return 0;
+    }
+    fichero_salida = fopen(nombre_salida, "a"); // Conservar los datos si se reutiliza el puerto
+    if (fichero_salida == NULL) {
         perror(nombre_salida);
         return 0;
     }
     // Reutilizar todos los printf, fprintf, perror y fwrite existentes
-    if (dup2(fileno(stdout), STDERR_FILENO) == -1) {
-        perror("dup2 stderr");
+    if (dup2(fileno(fichero_salida), STDOUT_FILENO) == -1 ||
+        dup2(fileno(fichero_salida), STDERR_FILENO) == -1) {
+        perror("dup2 salida");
+        fclose(fichero_salida);
+        return 0;
+    }
+    if (fclose(fichero_salida) == EOF) {
+        perror("fclose salida");
         return 0;
     }
     printf("Puerto efimero del cliente: %u\n", (unsigned)ntohs(direccion_local->sin_port));
     return 1;
+}
+
+// Compartir la creacion inicial y las reconexiones TCP, sin duplicar su limpieza.
+static int establecer_conexion_tcp(const struct sockaddr_in *direccion,
+                                   struct sockaddr_in *direccion_local, const char *nombre_servidor)
+{
+    int sckt_conexion = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (sckt_conexion == -1) {
+        perror("socket TCP");
+        return -1;
+    }
+    if (connect(sckt_conexion, (const struct sockaddr *)direccion, sizeof(*direccion)) == -1) {
+        perror("connect");
+        goto cerrar;
+    }
+    if (!preparar_salida(sckt_conexion, direccion_local)) {
+        goto cerrar;
+    }
+    printf("[TCP] Conectado a %s:%d\n", nombre_servidor, PUERTO);
+    return sckt_conexion;
+
+cerrar:
+    if (close(sckt_conexion) == -1) {
+        perror("close conexion TCP");
+    }
+    return -1;
 }
 
 // Igual que en el servidor: bytes hasta CR-LF CR-LF, 0 si faltan datos y -1 si hay error
@@ -66,9 +105,6 @@ static int validar_cabeceras(const char *respuesta, size_t longitud)
 
     for (i = 0; i < longitud; i++) {
         if (respuesta[i] == '\r') {
-            if (i - inicio_linea + 2 > MAX_LINEA) {
-                goto linea_larga;
-            }
             if (i + 1 == longitud) {
                 return 0;
             }
@@ -84,16 +120,9 @@ static int validar_cabeceras(const char *respuesta, size_t longitud)
             if (respuesta[i] == '\n') {
                 goto delimitacion_incorrecta;
             }
-            if (i - inicio_linea + 1 > MAX_LINEA - 2) {
-                goto linea_larga;
-            }
         }
     }
     return 0;
-
-linea_larga:
-    fprintf(stderr, "Una linea de respuesta supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
-    return -1;
 
 delimitacion_incorrecta:
     fprintf(stderr, "Las cabeceras de respuesta deben terminar con CR-LF.\n");
@@ -215,7 +244,7 @@ int main(int argc, char *argv[])
     struct addrinfo hints = {0}, *res;
     struct sigaction accion_alarma = {0};
     char peticion[TAM_BUFFER + 1], respuesta[TAM_BUFFER + 1];
-    char orden[MAX_LINEA + 1], *metodo, *recurso, *indicador;
+    char orden[TAM_BUFFER + 1], *metodo, *recurso, *indicador;
     size_t longitud_peticion, longitud_contenido, longitud_respuesta;
     size_t total = 0;
     int errcode, longitud, longitud_cabeceras = 0, cerrar_peticion, cerrar_respuesta;
@@ -233,24 +262,18 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    // La linea Host ocupa seis bytes de prefijo y otros dos de CR-LF
-    if (strlen(argv[1]) > MAX_LINEA - 8) {
-        fprintf(stderr, "La linea Host supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
-        return EXIT_FAILURE;
-    }
     fichero_ordenes = fopen(argv[3], "r");
     if (fichero_ordenes == NULL) {
         perror(argv[3]);
         goto cerrar;
     }
-    // Crear unicamente el socket del protocolo seleccionado
-    sckt_cliente = socket(AF_INET, tipo, 0);
-    if (sckt_cliente == -1) {
-        perror("socket");
-        goto cerrar;
-    }
-
     if (tipo == SOCK_DGRAM) {
+        // El socket UDP se conserva durante toda la lectura del fichero.
+        sckt_cliente = socket(AF_INET, tipo, 0);
+        if (sckt_cliente == -1) {
+            perror("socket");
+            goto cerrar;
+        }
         // Sin SA_RESTART, SIGALRM puede interrumpir recvfrom
         accion_alarma.sa_handler = atender_alarma;
         sigemptyset(&accion_alarma.sa_mask);
@@ -287,15 +310,11 @@ int main(int argc, char *argv[])
     freeaddrinfo(res);
 
     if (tipo == SOCK_STREAM) {
-        if (connect(sckt_cliente, (const struct sockaddr *)&direccion, sizeof(direccion)) == -1) {
-            perror("connect");
-            goto cerrar;
-        }
-        if (!preparar_salida(sckt_cliente, &direccion_local)) {
+        sckt_cliente = establecer_conexion_tcp(&direccion, &direccion_local, argv[1]);
+        if (sckt_cliente == -1) {
             goto cerrar;
         }
         salida_abierta = 1;
-        printf("[TCP] Conectado a %s:%d\n", argv[1], PUERTO);
     }
 
     while (1) {
@@ -307,7 +326,7 @@ int main(int argc, char *argv[])
                 perror("fgets");
                 goto cerrar;
             }
-            if (tipo == SOCK_STREAM) {
+            if (tipo == SOCK_STREAM && sckt_cliente != -1) {
                 struct timeval tiempo_espera = {TIEMPO_ESPERA_CIERRE_TCP, 0};
                 ssize_t recibidos;
 
@@ -356,11 +375,6 @@ int main(int argc, char *argv[])
             fprintf(stderr, "Uso: METODO /recurso [k|c]\n");
             continue;
         }
-        // Dos espacios, HTTP/1.1 y CR-LF ocupan otros 12 bytes
-        if (strlen(metodo) + strlen(recurso) + 12 > MAX_LINEA) {
-            fprintf(stderr, "La primera linea HTTP supera los %d bytes.\n", MAX_LINEA);
-            continue;
-        }
         cerrar_peticion = indicador != NULL && strcmp(indicador, "c") == 0;
         //Sin indicador no se especifica Connection y se mantiene el dialogo por defecto
         longitud = snprintf(peticion, sizeof(peticion),
@@ -370,12 +384,20 @@ int main(int argc, char *argv[])
                             indicador == NULL ? "" :
                             (cerrar_peticion ? "Connection: close\r\n" : "Connection: keep-alive\r\n"));
         if (longitud < 0 || (size_t)longitud >= sizeof(peticion)) {
-            fprintf(stderr, "No se pudo construir la peticion HTTP.\n");
+            fprintf(stderr, "La peticion HTTP no cabe en el buffer de %d bytes.\n", TAM_BUFFER);
             goto cerrar;
         }
         longitud_peticion = (size_t)longitud;
 
         if (tipo == SOCK_STREAM) {
+            // Reconectar solo cuando ya hay una nueva peticion valida que enviar.
+            if (sckt_cliente == -1) {
+                sckt_cliente = establecer_conexion_tcp(&direccion, &direccion_local, argv[1]);
+                if (sckt_cliente == -1) {
+                    goto cerrar;
+                }
+                salida_abierta = 1;
+            }
             // Completar los envios parciales, sin transmitir el '\0' de C
             while (total < longitud_peticion) {
                 ssize_t n = send(sckt_cliente, peticion + total, longitud_peticion - total, MSG_NOSIGNAL);
@@ -528,8 +550,15 @@ int main(int argc, char *argv[])
         fwrite(respuesta + longitud_cabeceras, 1, longitud_contenido, stdout);
         putchar('\n');
         resultado = EXIT_SUCCESS;
-        if (cerrar_peticion || cerrar_respuesta) {
-            break;
+        if (tipo == SOCK_STREAM && (cerrar_peticion || cerrar_respuesta)) {
+            if (close(sckt_cliente) == -1) {
+                sckt_cliente = -1;
+                perror("close conexion TCP");
+                resultado = EXIT_FAILURE;
+                goto cerrar;
+            }
+            sckt_cliente = -1;
+            printf("[TCP] Conexion finalizada.\n");
         }
     }
     printf("[%s] Dialogo finalizado.\n", argv[2]);

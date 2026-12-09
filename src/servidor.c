@@ -24,8 +24,7 @@
 #define PUERTO 10938
 #define TIEMPO_ESPERA_TCP 5
 #define TIEMPO_ESPERA_SELECT 1 //Evita que el servidor quede bloqueado si recibe SIGTERM
-#define MAX_LINEA 516 // Incluye los dos bytes de CR-LF
-#define TAM_BUFFER 8192 // Capacidad local, no limite del protocolo. Se reserva otro byte para '\0'
+#define TAM_BUFFER 65507 // Limite del mensaje completo; el terminador '\0' se reserva aparte
 
 static volatile sig_atomic_t finalizar_servidor = 0;
 
@@ -45,10 +44,6 @@ static int validar_cabeceras(const char *peticion, size_t longitud)
 
         //COMPROBAMOS SI ES RETORNO DE CARRO \r
         if (peticion[i] == '\r') {
-            //Comprobamos si la linea no es más larga que 516 bytes (incluido CR-LF)
-            if (i - inicio_linea + 2 > MAX_LINEA) {
-                goto linea_larga;
-            }
             //Si se cumple quiere decir que no hemos recibido salto de línea y volveremos a pedirlo en el siguiente recv
             if (i + 1 == longitud) {
                 return 0; // El LF puede llegar en el siguiente recv
@@ -69,17 +64,9 @@ static int validar_cabeceras(const char *peticion, size_t longitud)
             if (peticion[i] == '\n') {
                 goto delimitacion_incorrecta;
             }
-            // Reservar dos bytes para el CR-LF, aunque todavia no haya llegado
-            if (i - inicio_linea + 1 > MAX_LINEA - 2) {
-                goto linea_larga;
-            }
         }
     }
     return 0;
-
-linea_larga:
-    fprintf(stderr, "Una linea supera los %d bytes, incluido CR-LF.\n", MAX_LINEA);
-    return -1;
 
 delimitacion_incorrecta:
     fprintf(stderr, "Delimitacion incorrecta: se esperaba CR-LF.\n");
@@ -145,7 +132,7 @@ static int interpretar_peticion(const char *peticion, size_t longitud, const cha
         // Las demas cabeceras se permiten sin utilizarlas todavia
         linea = fin_linea + 2;
     }
-    // Los campos caben en MAX_LINEA tras validar la longitud de la primera linea
+    // Los campos caben en TAM_BUFFER + 1 porque proceden de una peticion que cabe en el buffer
     strcpy(metodo_solicitado, metodo);
     strcpy(recurso_solicitado, recurso);
     // Sin Connection: close, el dialogo puede continuar por defecto
@@ -164,7 +151,9 @@ incorrecta:
 static void registrar_peticion(const struct sockaddr_in *cliente, const char *protocolo,
                                const char *recurso, const char *resultado_peticion)
 {
-    char direccion_ip[INET_ADDRSTRLEN], nombre_host[NI_MAXHOST], fecha[32], linea[TAM_BUFFER];
+    char direccion_ip[INET_ADDRSTRLEN], nombre_host[NI_MAXHOST], fecha[32];
+    // El log necesita espacio para el recurso y para los datos adicionales del cliente.
+    char linea[TAM_BUFFER + NI_MAXHOST + INET_ADDRSTRLEN + 256];
     time_t ahora = time(NULL);
     struct tm *hora_local;
     int descriptor_log, longitud;
@@ -211,9 +200,9 @@ static void registrar_peticion(const struct sockaddr_in *cliente, const char *pr
 
 // Construye las respuestas 200, 404 y 501 mediante la misma logica para TCP y UDP
 static int construir_respuesta(const char *metodo, const char *recurso, char *respuesta,
-                              int *cerrar_conexion, int tipo, const char **resultado_peticion)
+                              int *cerrar_conexion, const char **resultado_peticion)
 {
-    char ruta[MAX_LINEA + 4], contenido[TAM_BUFFER];
+    char ruta[TAM_BUFFER + 4], contenido[TAM_BUFFER];
     char cabecera_keep_alive[64] = "";
     const char *estado = "200 OK";
     FILE *archivo = NULL;
@@ -267,8 +256,8 @@ static int construir_respuesta(const char *metodo, const char *recurso, char *re
         }
     }
 
-    // El timeout de inactividad se aplica unicamente a las conexiones TCP
-    if (tipo == SOCK_STREAM && !*cerrar_conexion) {
+    // Cabeceras de aplicacion comunes; UDP ignora su efecto sobre la conexion.
+    if (!*cerrar_conexion) {
         snprintf(cabecera_keep_alive, sizeof(cabecera_keep_alive),
                  "Keep-Alive: timeout=%d\r\n", TIEMPO_ESPERA_TCP);
     }
@@ -304,7 +293,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
         return;
     }
     while (1) {
-        char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
+        char buffer_http[TAM_BUFFER + 1], metodo[TAM_BUFFER + 1], recurso[TAM_BUFFER + 1];
         size_t total = 0, enviados = 0;
         int longitud_cabeceras = 0, longitud_respuesta, cerrar_conexion;
         const char *resultado_peticion;
@@ -353,7 +342,7 @@ static void atender_tcp(int sckt_tcp_conexion, const struct sockaddr_in *cliente
 
         // Reutilizar el buffer de la peticion para almacenar la respuesta
         longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
-                                                SOCK_STREAM, &resultado_peticion);
+                                                &resultado_peticion);
         if (longitud_respuesta == -1) {
             registrar_peticion(cliente, "TCP", recurso, resultado_peticion);
             return;
@@ -390,7 +379,7 @@ static void atender_udp(int sckt_udp)
 {
     struct sockaddr_in cliente = {0};
     socklen_t longitud_cliente = sizeof(cliente);
-    char buffer_http[TAM_BUFFER + 1], metodo[MAX_LINEA], recurso[MAX_LINEA];
+    char buffer_http[TAM_BUFFER + 1], metodo[TAM_BUFFER + 1], recurso[TAM_BUFFER + 1];
     ssize_t recibidos, enviados;
     int longitud_cabeceras, longitud_respuesta, cerrar_conexion;
     const char *resultado_peticion;
@@ -419,9 +408,9 @@ static void atender_udp(int sckt_udp)
     }
     /* printf("[UDP] Peticion recibida:\n%s", buffer_http); //PRINTF INUTIL DESPUES DE DAEMONIZAR */
 
-    // Connection controla el dialogo del cliente, sin cerrar el socket UDP del servidor
+    // UDP conserva las cabeceras HTTP, sin aplicar su efecto sobre la conexion.
     longitud_respuesta = construir_respuesta(metodo, recurso, buffer_http, &cerrar_conexion,
-                                            SOCK_DGRAM, &resultado_peticion);
+                                            &resultado_peticion);
     if (longitud_respuesta == -1) {
         registrar_peticion(&cliente, "UDP", recurso, resultado_peticion);
         return;
